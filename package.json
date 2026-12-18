@@ -1,0 +1,25 @@
+{
+  "name": "wechat-comment-cloud",
+  "version": "0.1.4",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "panel": "node src/panel.ts",
+    "build:panel": "pnpm --dir panel run build",
+    "package:win": "pwsh -NoProfile -File ops/Package.ps1",
+    "build:desktop": "dotnet build desktop/WechatDesktop.csproj -c Release",
+    "candidate": "node src/cli.ts candidate",
+    "start": "node src/cli.ts start",
+    "status": "node src/cli.ts status",
+    "qq:status": "node src/qq-setup.ts status",
+    "qq:verify": "node src/qq-setup.ts verify",
+    "qq:bind": "node src/qq-setup.ts bind",
+    "qq:bind-test": "node src/qq-setup.ts bind-test",
+    "qq:sample": "node src/qq-setup.ts send-sample",
+    "pause-delivery": "node src/cli.ts pause-delivery",
+    "stop": "node src/cli.ts stop"
+  },
+  "engines": {
+    "node": ">=24.12.0"
+  }
+}

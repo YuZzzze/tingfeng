@@ -1,0 +1,37 @@
+{
+  "prepareAt": "",
+  "desktop": {
+    "userSid": "",
+    "executable": "",
+    "windowClass": "",
+    "controls": {
+      "login": "",
+      "openCatalog": "",
+      "catalog": "",
+      "catalogAccount": "",
+      "catalogReady": "",
+      "catalogCount": "",
+      "articlePrefix": "",
+      "itemId": "",
+      "itemTime": "",
+      "article": "",
+      "account": "js_name",
+      "articleId": "",
+      "publishedAt": "publish_time",
+      "openComments": "",
+      "comments": "",
+      "commentCount": "",
+      "commentPrefix": "",
+      "empty": "",
+      "avatar": "",
+      "authorBadge": "",
+      "time": "",
+      "body": "",
+      "crash": "",
+      "activeTab": "",
+      "tabArticleId": "",
+      "reload": ""
+    }
+  },
+  "tesseract": ""
+}

@@ -1,0 +1,7 @@
+{
+  "name": "tingfeng",
+  "productName": "听风",
+  "version": "0.1.4",
+  "main": "main.cjs",
+  "private": true
+}
