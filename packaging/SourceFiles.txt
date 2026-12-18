@@ -1,4 +1,6 @@
+.github/workflows/windows.yml
 .gitignore
+README.md
 package.json
 config.template.json
 client/main.cjs
@@ -19,9 +21,11 @@ desktop/Screenshot.cs
 desktop/WechatDesktop.csproj
 desktop/Window.cs
 ops/Get-BuildTools.ps1
+ops/Get-DistributionTools.ps1
 ops/New-AppIcons.ps1
 ops/New-QQSample.ps1
 ops/Package.ps1
+ops/Test-Installers.ps1
 packaging/Installer.nsi
 packaging/Open-Web.cmd
 packaging/SourceFiles.txt

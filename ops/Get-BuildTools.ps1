@@ -8,6 +8,9 @@ $packages = @(
 foreach ($package in $packages) {
     $archive = Join-Path $cache ($package.Name+'.zip')
     if (!(Test-Path $archive) -or (Get-FileHash $archive).Hash -ne $package.Hash) {
+        curl.exe -fsSL --retry 2 --connect-timeout 15 --max-time 180 -o $archive $package.Url
+    }
+    if (!(Test-Path $archive) -or (Get-FileHash $archive).Hash -ne $package.Hash) {
         $offsets = for ($offset=0; $offset -lt $package.Size; $offset+=4MB) { $offset }
         $offsets | ForEach-Object -Parallel {
             $item = $using:package
@@ -45,9 +48,16 @@ if ($digest -cne 'VKMiizYdmNdJOWpRGz4trl4lD++BvYP2irAXpMilheUP0pc93iKlWAoP843Vlr
 if ($LASTEXITCODE) { throw 'NSIS extraction failed' }
 Write-Output 'Verified NSIS'
 New-Item -ItemType Directory -Path "$cache\licenses" -Force | Out-Null
-foreach($source in 'tesseract-ocr/tesseract','tesseract-ocr/tessdata_fast','DanBloomberg/leptonica') {
-    $name=$source.Split('/')[1]
-    $file=if($name -eq 'leptonica'){'leptonica-license.txt'}else{'LICENSE'}
-    curl.exe -fsSL --retry 2 -o "$cache\licenses\$name.txt" "https://raw.githubusercontent.com/$source/master/$file"
-    if ($LASTEXITCODE) { throw 'License download failed' }
+$licenses=@{
+    tesseract='tesseract-ocr/tesseract/5.5.3/LICENSE'
+    tessdata_fast='tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/LICENSE'
+    leptonica='DanBloomberg/leptonica/9b56d33c86a1bedd58e4241fb4e6a3311214869d/leptonica-license.txt'
+}
+foreach($name in $licenses.Keys) {
+    $file = "$cache\licenses\$name.txt"
+    curl.exe -fsSL --retry 2 -o $file "https://raw.githubusercontent.com/$($licenses[$name])"
+    if ($LASTEXITCODE) { throw "License download failed: $name" }
+    $expected = if ($name -eq 'leptonica') { '87829abb5bbb00b55a107365da89e9a33f86c4250169e5a1e5588505be7d5806' }
+        else { 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30' }
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $expected) { throw "License mismatch: $name" }
 }

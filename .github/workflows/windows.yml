@@ -1,0 +1,142 @@
+name: Windows installers
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check version and release target
+        id: version
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$' -or
+              (Get-Content client/package.json -Raw | ConvertFrom-Json).version -cne $version -or
+              !(Get-Content panel/src/main.tsx -Raw).Contains("Windows · v$version</small>") -or
+              !(Get-Content 'packaging/使用说明.txt' -First 1).Contains(" $version ")) {
+              throw 'Inconsistent application version'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag does not match package.json' }
+              git merge-base --is-ancestor HEAD origin/main
+              if ($LASTEXITCODE) { throw 'A release must use a commit from main' }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: '11.25.0'
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.405'
+      - name: Install locked dependencies
+        run: pnpm --dir panel install --frozen-lockfile
+      - name: Build Windows capture helper
+        run: dotnet build desktop/WechatDesktop.csproj -c Release
+      - name: Prepare verified build tools and runtimes
+        run: |
+          ./ops/Get-BuildTools.ps1
+          ./ops/Get-DistributionTools.ps1
+      - name: Build and verify both installers
+        run: |
+          ./ops/Package.ps1 -ToolsRoot "$PWD/runtime/distribution-tools"
+          ./ops/Test-Installers.ps1
+      - name: Keep verified installers for one day
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-installers
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          path: |
+            release/TingFeng-${{ steps.version.outputs.version }}-Standard-win-x64-Setup.exe
+            release/TingFeng-${{ steps.version.outputs.version }}-Lite-win-x64-Setup.exe
+            release/SHA256SUMS.txt
+
+  release:
+    needs: build
+    if: github.repository == 'YuZzzze/tingfeng' && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download this run's verified installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-installers
+      - name: Publish only after both uploaded hashes match
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$tag" == "$GITHUB_REF_NAME" ]]
+          api="repos/$GH_REPO"
+          [[ "$(gh api "$api/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          existing=$(gh api "$api/releases" --paginate --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$existing"; then
+            echo 'A draft or release already exists; refusing to overwrite it.' >&2
+            exit 1
+          fi
+          standard="TingFeng-$VERSION-Standard-win-x64-Setup.exe"
+          lite="TingFeng-$VERSION-Lite-win-x64-Setup.exe"
+          sha256sum "$lite" "$standard" > verified.txt
+          diff -u <(tr -d '\r' < SHA256SUMS.txt) verified.txt
+          base="https://github.com/$GH_REPO/releases/download/$tag"
+          cat > notes.md <<EOF
+          ## Windows x64 安装包
+
+          两个版本选一个即可。安装后按首次使用向导连接电脑微信。
+
+          - [标准版]($base/$standard)：桌面客户端和系统托盘。
+          - [轻量版]($base/$lite)：浏览器管理，不含 Electron。
+
+          自动推送需要自己的 QQ 机器人；仅本地采集不需要。当前安装程序未签名。
+
+          ## SHA-256
+
+          EOF
+          sed 's/^/    /' verified.txt >> notes.md
+          gh release create "$tag" "$standard" "$lite" --verify-tag --draft --title "听风 $tag" --notes-file notes.md
+          id=$(gh api "$api/releases" --paginate --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "$api/releases/$id" > draft.json
+          jq -e '.draft and (.assets | length == 2)' draft.json
+          while read -r hash file; do
+            jq -e --arg file "$file" --arg digest "sha256:$hash" \
+              'any(.assets[]; .name == $file and .state == "uploaded" and .digest == $digest)' draft.json
+          done < verified.txt
+          [[ "$(gh api "$api/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh api --method PATCH "$api/releases/$id" -F draft=false --jq .html_url
