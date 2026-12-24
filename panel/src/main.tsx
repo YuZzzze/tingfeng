@@ -5,8 +5,8 @@ import { Alert, Button, CircularProgress, CssBaseline, Dialog, DialogActions, Di
 import { Activity, ArrowRight, Bell, BellOff, Bot, ChevronRight, Clock3, FileText, History as HistoryIcon,
   Image as ImageIcon, Inbox, LayoutDashboard, ListFilter, Menu, MessageCircle, MessagesSquare, Monitor, Pause,
   Play, Radio, RefreshCw, RotateCw, ScanLine, Send, Settings2, ShieldCheck, Square, UserRound, Ellipsis, CalendarDays,
-  ImageOff, Smartphone, CircleAlert, ChevronLeft, SlidersHorizontal } from 'lucide-react';
-import { request, subscribe, type Action, type Config, type History, type Mode, type Overview, type RecordItem } from './api';
+  ImageOff, Smartphone, CircleAlert, ChevronLeft, SlidersHorizontal, LogOut } from 'lucide-react';
+import { lite, request, subscribe, type Action, type Config, type History, type Mode, type Overview, type RecordItem } from './api';
 import Setup, { BindAccount, CredentialsForm, SampleCheck } from './Setup';
 import './style.css';
 
@@ -340,7 +340,9 @@ function App() {
   const [active,setActive]=useState<RecordItem>();
   const [confirm,setConfirm]=useState<{text:string;execute:()=>void}>();
   const [busy,setBusy]=useState(false);
+  const [exited,setExited]=useState(false);
   useEffect(()=>{
+    if (exited) return;
     const stop=new AbortController();
     const clock=setInterval(()=>setNow(Date.now()),1000);
     async function connect(){
@@ -356,7 +358,7 @@ function App() {
     }
     connect();
     return ()=>{stop.abort();clearInterval(clock);};
-  },[]);
+  },[exited]);
   useEffect(()=>{
     if (!checkAfter) return;
     const current=data?.current;
@@ -377,8 +379,9 @@ function App() {
     setBusy(true);
     const startedAt=Date.now();
     try {
-      const response=await request(`actions/${name}`,body);
+      const response=await request(name==='exit'?'exit':`actions/${name}`,body);
       const {result}=await response.json();
+      if (name==='exit') { setExited(true); return; }
       if (['article-status','prepare','open-catalog'].includes(name)) setArticleReport(result);
       else if (name==='check') setCheckAfter(startedAt);
       else setNotice({error:false,text:result});
@@ -390,13 +393,21 @@ function App() {
       setBusy(false);
     }
   };
+  if (exited) return <div className="empty exited" role="status">
+    <Monitor size={32}/><h1>控制台已退出</h1>
+    <p>后台监听不受影响。要再次打开控制台，请双击「听风轻量版」快捷方式。</p>
+  </div>;
   const props=data?{data,go,run,now}:null;
   return <div className="layout">
     {expanded && <div className="shade" onClick={()=>setExpanded(false)}/>}
     <aside className={expanded?'expanded':''}>
       <div className="brand"><div className="brand-icon"><Radio size={24}/></div><div><b>听风</b><span>公众号监听助手</span></div></div>
-      <nav>{pages.map(({title,icon:Icon},index)=><button aria-current={page===index?'page':undefined} className={page===index?'chosen':''} key={title} onClick={()=>go(index)}><Icon size={18}/>{title}</button>)}</nav>
-      <div className="sidebar-footer"><Monitor size={17}/><div>本机控制台<small>Windows · v0.1.4</small></div></div>
+      <nav>
+        {pages.map(({title,icon:Icon},index)=><button aria-current={page===index?'page':undefined} className={page===index?'chosen':''} key={title} onClick={()=>go(index)}><Icon size={18}/>{title}</button>)}
+        {lite && <button className="exit" disabled={busy || !connected || !!data?.pending} onClick={()=>run('exit',{confirm:true},
+          '退出本机控制台？后台监听不受影响。退出后需要双击快捷方式重新打开。如果想稍后从收藏夹访问，直接关闭网页即可。')}><LogOut size={18}/>退出控制台</button>}
+      </nav>
+      <div className="sidebar-footer"><Monitor size={17}/><div>本机控制台<small>Windows · v0.1.5</small></div></div>
     </aside>
     <main><header><div><IconButton className="menu" aria-label="菜单" onClick={()=>setExpanded(true)}><Menu/></IconButton><h1>{pages[page].title}</h1></div>
       <div className="clock"><Badge tone={connected?'indigo':'red'} text={connected?'控制台已连接':'正在重连'}/><time><CalendarDays size={15}/>北京时间 {time(now,true)}</time></div></header>

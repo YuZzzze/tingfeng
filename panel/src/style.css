@@ -27,7 +27,10 @@ nav { display:grid; gap:6px; padding-bottom:28px; }
 nav button { display:flex; gap:13px; align-items:center; padding:0 15px; height:44px; color:#515e79; font-size:14px; border-radius:10px; }
 nav button:hover,.records button:hover,.setup-modes button:hover { background:#f5f6ff; }
 nav button.chosen { font-weight:650; background:var(--tint); color:#3546c5; }
-nav button:nth-child(3),nav button:nth-child(5) { margin-top:14px; }
+nav button:nth-child(3),nav button:nth-child(5),nav button.exit { margin-top:14px; }
+nav button:disabled { opacity:.55; cursor:default; }
+.empty.exited { min-height:100vh; padding:24px; }
+.exited h1 { color:var(--ink); }
 .sidebar-footer { margin-top:auto; border-top:1px solid var(--line); gap:12px; padding:21px 10px; font-size:13px; }
 .sidebar-footer svg, .card-head>svg { color:var(--muted); }
 main { margin-left:var(--rail); padding:0 clamp(22px,2.9vw,54px) 32px; }

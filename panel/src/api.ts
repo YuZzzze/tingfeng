@@ -37,9 +37,12 @@ export interface Overview {
   bot: { configured: boolean; bound: boolean; sample?: string | null; lastBotCheck: { time: number; ok: boolean } | null;
     pairingInterrupted?: boolean; pairing: { phrase: string; expiresAt: number } | null };
 }
-const key = location.hash.slice(1) || sessionStorage.getItem('panel-access') || '';
-if (location.hash) {
-  sessionStorage.setItem('panel-access', key);
+const access = document.querySelector<HTMLMetaElement>('meta[name="tingfeng-access"]');
+export const lite = access !== null;
+const key = access?.content ?? (location.hash.slice(1) || sessionStorage.getItem('panel-access') || '');
+access?.remove();
+if (location.hash || (lite && location.search)) {
+  if (!lite) sessionStorage.setItem('panel-access', key);
   history.replaceState(null, '', location.pathname);
 }
 const messages: Record<string, string> = {
@@ -53,7 +56,8 @@ const messages: Record<string, string> = {
   'calendar-unknown': '交易日历没有覆盖今天，暂不能启动自动监听。',
   'binding-unavailable': '请核对机器人配置和绑定状态，不要同时发起两次绑定。',
   'confirm-first': '请先确认这次操作。',
-  'unauthorized': '连接已失效，请从启动器重新打开控制台。', 'busy': '有操作正在执行，请稍候。',
+  'unauthorized': lite ? '连接已失效，请刷新页面。' : '连接已失效，请从启动器重新打开控制台。',
+  'busy': '有操作正在执行，请稍候。',
   'already-running': '已有监听在运行。', 'launch-failed': '启动失败，请检查运行环境与配置。',
   'invalid-settings': '请检查时间和间隔。准备时间应早于 09:15，检查间隔为 10–45 秒。',
   'recipient-needed': '请先绑定收件人。', 'expired': '请先在系统设置中指定未来的推送截止时间。',
