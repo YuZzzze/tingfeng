@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -12,6 +14,13 @@ internal static class CatalogNavigation
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr window, int command);
+    private delegate bool EnumChildProc(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumChildProc callback, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumChildProc callback, IntPtr data);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     internal const string Account = "柚子小风";
 
     internal static bool IsForeground(AutomationElement root) => GetForegroundWindow() == new IntPtr(root.Current.NativeWindowHandle);
@@ -45,21 +54,23 @@ internal static class CatalogNavigation
         throw new InvalidOperationException("sidebar-not-verified");
     }
 
-    public static AutomationElement ArticlesTab()
+    public static AutomationElement ArticlesTab(Window window)
     {
-        IntPtr handle = GetForegroundWindow();
-        var root = AutomationElement.FromHandle(handle);
+        window.EnsureAvailable();
+        var root = window.Root;
         var document = ProfileDocument(root) ?? throw new InvalidOperationException("missing-profile");
         var tab = Visible(document, ControlType.TabItem, "文章").Single();
         if (!tab.Current.ClassName.Split(' ').Contains("active"))
         {
-            if (!tab.Current.IsEnabled || handle != GetForegroundWindow()) throw new InvalidOperationException("profile-changed");
+            if (!tab.Current.IsEnabled || ProfileDocument(root) is not { } current || !Automation.Compare(document, current))
+                throw new InvalidOperationException("profile-changed");
             if (tab.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke)) ((InvokePattern)invoke).Invoke();
             else if (tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var select)) ((SelectionItemPattern)select).Select();
             else throw new InvalidOperationException("no-tab-action");
         }
-        for (int attempt = 0; attempt < 20 && handle == GetForegroundWindow(); attempt++)
+        for (int attempt = 0; attempt < 20; attempt++)
         {
+            window.EnsureAvailable();
             document = ProfileDocument(root);
             if (document != null && Visible(document, ControlType.TabItem, "文章").Single().Current.ClassName.Split(' ').Contains("active"))
                 return document;
@@ -68,15 +79,24 @@ internal static class CatalogNavigation
         throw new InvalidOperationException("article-tab-not-confirmed");
     }
 
-    public static void OpenItem(AutomationElement document, ProfileArticles.Item item)
+    public static void OpenItem(Window window, AutomationElement document, ProfileArticles.Item item)
     {
-        var root = AutomationElement.FromHandle(GetForegroundWindow());
-        if (ProfileDocument(root) is not { } current || !Automation.Compare(document, current) ||
+        window.EnsureAvailable();
+        if (ProfileDocument(window.Root) is not { } current || !Automation.Compare(document, current) ||
             !item.Button.Current.IsEnabled || item.Button.Current.IsOffscreen ||
-            !item.Button.TryGetCurrentPattern(InvokePattern.Pattern, out var action) ||
-            GetForegroundWindow() != new IntPtr(root.Current.NativeWindowHandle))
+            !item.Button.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
             throw new InvalidOperationException("article-not-in-view");
         ((InvokePattern)action).Invoke();
+    }
+
+    internal static Window ArticleWindow(ArticlePage page)
+    {
+        var root = Ancestor(page.Document, AutomationElement.RootElement, "Chrome_WidgetWin_0");
+        var window = Window.FromBrowser(root);
+        var current = ArticlePage.InWindow(window.Root, Account);
+        if (current?.Article != page.Article || !Automation.Compare(current.Document, page.Document))
+            throw new InvalidOperationException("article-changed");
+        return window;
     }
 
     public static AutomationElement ActivateArticle(ArticlePage page)
@@ -93,39 +113,70 @@ internal static class CatalogNavigation
         return root;
     }
 
-    private static bool DetachProfile(IntPtr main)
+    private static IEnumerable<AutomationElement> BrowserRoots(DesktopProfile? profile, IntPtr parent)
     {
-        var root = AutomationElement.FromHandle(main);
-        var document = ProfileDocument(root);
-        if (document == null) return false;
-        var browser = Ancestor(document, root, "Chrome_WidgetWin_0");
+        // Filter native HWNDs before touching UIA, including during discovery.
+        // Never ask the Qt chat window to build its accessibility tree.
+        var hosts = new List<IntPtr>();
+        bool Collect(IntPtr handle, IntPtr data)
+        {
+            var name = new StringBuilder(128);
+            GetClassName(handle, name, name.Capacity);
+            if (name.ToString() == "Chrome_WidgetWin_0" && Window.HasVisibleArea(handle)) hosts.Add(handle);
+            return true;
+        }
+        if (parent == IntPtr.Zero)
+        {
+            if (!EnumWindows(Collect, IntPtr.Zero)) throw new InvalidOperationException("window-list-unavailable");
+        }
+        else EnumChildWindows(parent, Collect, IntPtr.Zero);
+        int session = Process.GetCurrentProcess().SessionId;
+        foreach (var handle in hosts)
+        {
+            if (GetWindowThreadProcessId(handle, out int pid) == 0) continue;
+            using var owner = Process.GetProcessById(pid);
+            if (owner.ProcessName != "WeChatAppEx" || owner.SessionId != session) continue;
+            if (profile != null && !string.Equals(owner.MainModule?.FileName, profile.Executable, StringComparison.OrdinalIgnoreCase)) continue;
+            CatalogSearch.RequireResponsive(handle);
+            var root = AutomationElement.FromHandle(handle);
+            if (root.Current.ProcessId != pid || new IntPtr(root.Current.NativeWindowHandle) != handle ||
+                root.Current.ClassName != "Chrome_WidgetWin_0" || (parent != IntPtr.Zero && !IsChild(parent, handle)))
+                throw new InvalidOperationException("browser-changed");
+            yield return root;
+        }
+    }
+
+    private static bool DetachProfile(IntPtr main, DesktopProfile? profile, uint tick)
+    {
+        CatalogSearch.RequireResponsive(main);
+        if (CatalogSearch.InputTick() != tick || GetForegroundWindow() != main)
+            throw new InvalidOperationException("input-changed");
+        var profiles = BrowserRoots(profile, main)
+            .Select(host => (host, document: ProfileDocument(host)))
+            .Where(item => item.document != null).ToArray();
+        if (profiles.Length == 0) return false;
+        if (profiles.Length != 1) throw new InvalidOperationException("sidebar-not-verified");
+        var (browser, document) = profiles[0];
         var buttons = Visible(browser, ControlType.Button, "恢复").Where(element => element.Current.ClassName == "ImageButton").ToArray();
         if (buttons.Length != 1) throw new InvalidOperationException("restore-button-not-unique");
         var button = buttons[0];
         var toolbar = Ancestor(button, browser, "ToolbarView");
         if (Visible(toolbar, ControlType.Button, "搜一搜").Length != 1 || !button.Current.IsEnabled ||
-            !button.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke) || GetForegroundWindow() != main ||
-            ProfileDocument(root) is not { } current || !Automation.Compare(document, current))
+            !button.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke) ||
+            ProfileDocument(browser) is not { } current || !Automation.Compare(document, current))
             throw new InvalidOperationException("sidebar-changed");
+        var handle = new IntPtr(browser.Current.NativeWindowHandle);
+        CatalogSearch.RequireResponsive(handle);
+        CatalogSearch.RequireResponsive(main);
+        if (!IsChild(main, handle)) throw new InvalidOperationException("sidebar-changed");
+        CatalogSearch.CheckInput(main, tick);
         ((InvokePattern)invoke).Invoke();
         return true;
     }
 
-    internal static IEnumerable<AutomationElement> Browsers(DesktopProfile? profile)
-    {
-        int session = Process.GetCurrentProcess().SessionId;
-        var filter = new PropertyCondition(AutomationElement.ClassNameProperty, "Chrome_WidgetWin_0");
-        var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, filter);
-        foreach (AutomationElement root in windows)
-        {
-            using var owner = Process.GetProcessById(root.Current.ProcessId);
-            if (owner.ProcessName != "WeChatAppEx" || owner.SessionId != session) continue;
-            if (profile != null && !string.Equals(owner.MainModule?.FileName, profile.Executable, StringComparison.OrdinalIgnoreCase)) continue;
-            yield return root;
-        }
-    }
+    internal static IEnumerable<AutomationElement> Browsers(DesktopProfile? profile) => BrowserRoots(profile, IntPtr.Zero);
 
-    private static void RestoreIfMinimized(AutomationElement root)
+    internal static void RestoreIfMinimized(AutomationElement root)
     {
         var handle = new IntPtr(root.Current.NativeWindowHandle);
         if (!IsIconic(handle)) return;
@@ -134,9 +185,71 @@ internal static class CatalogNavigation
         if (IsIconic(handle) || root.Current.IsOffscreen) throw new InvalidOperationException("browser-minimized");
     }
 
-    private static bool UseStandalone(DesktopProfile? profile, bool loading = false)
+    // Called after an unchanged background refresh, or an explicit recovery.
+    // Helpers run in separate processes, so enforce the cooldown under the navigation mutex.
+    internal static bool TryFocusDocument(AutomationElement root, AutomationElement document, BrowserTabs.View view, uint tick)
     {
-        IntPtr selected = IntPtr.Zero;
+        var directory = Environment.GetEnvironmentVariable("WCC_RUNTIME_DIR");
+        if (string.IsNullOrEmpty(directory) || !Path.IsPathFullyQualified(directory) ||
+            IsForeground(root) || unchecked((uint)Environment.TickCount - tick) < 3_000 ||
+            !document.Current.IsKeyboardFocusable || document.Current.IsOffscreen || !document.Current.IsEnabled ||
+            !BrowserTabs.StillSelected(root, view) || CatalogSearch.InputTick() != tick) return false;
+        var stamp = Path.Combine(directory, "document-focus.attempt");
+        if (File.Exists(stamp) && DateTime.UtcNow - File.GetLastWriteTimeUtc(stamp) < TimeSpan.FromSeconds(30))
+            return false;
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(stamp, "");
+        if (CatalogSearch.InputTick() != tick || IsForeground(root)) return false;
+        try { document.SetFocus(); }
+        catch (ElementNotEnabledException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        Thread.Sleep(300);
+        return true;
+    }
+
+    private static void RefreshOvernightProfile(Window window)
+    {
+        var root = window.Root;
+        using var owner = Process.GetProcessById(root.Current.ProcessId);
+        // A reused tab in a long-lived browser may still show yesterday's cached
+        // feed. Check the lifetime of the browser, never the date in a title.
+        if (owner.StartTime.ToUniversalTime().AddHours(8).Date >= DateTime.UtcNow.AddHours(8).Date) return;
+        var view = BrowserTabs.ActiveView(root) ?? throw new InvalidOperationException("profile-view-unknown");
+        var document = ProfileDocument(root) ?? throw new InvalidOperationException("existing-profile-not-ready");
+        var initial = document.GetRuntimeId();
+        var tab = Visible(document, ControlType.TabItem, "文章").Single().GetRuntimeId();
+        var tick = CatalogSearch.InputTick();
+        if (!BrowserTabs.PostRefresh(root, view)) throw new InvalidOperationException("profile-refresh-denied");
+        var elapsed = Stopwatch.StartNew();
+        bool retried = false;
+        while (elapsed.ElapsedMilliseconds < 6500)
+        {
+            Thread.Sleep(200);
+            try
+            {
+                window.EnsureAvailable();
+                var current = ProfileDocument(root);
+                if (current == null) continue;
+                if (!BrowserTabs.StillSelected(root, view)) throw new InvalidOperationException("profile-changed");
+                if (!current.GetRuntimeId().SequenceEqual(initial) ||
+                    !Visible(current, ControlType.TabItem, "文章").Single().GetRuntimeId().SequenceEqual(tab)) return;
+                if (retried || elapsed.ElapsedMilliseconds < 3100) continue;
+                retried = true;
+                if (CatalogSearch.InputTick() != tick) continue;
+                bool focused = TryFocusDocument(root, current, view, tick);
+                uint retryTick = focused ? CatalogSearch.InputTick() : tick;
+                if (ProfileDocument(root) is not { } same || !Automation.Compare(same, current) ||
+                    CatalogSearch.InputTick() != retryTick) continue;
+                if (!BrowserTabs.PostRefresh(root, view)) throw new InvalidOperationException("profile-refresh-denied");
+            }
+            catch (ElementNotAvailableException) { }
+        }
+        throw new InvalidOperationException("profile-refresh-unconfirmed");
+    }
+
+    private static Window? UseStandalone(DesktopProfile? profile, bool loading = false)
+    {
+        bool sawUnreadyProfile = false;
         foreach (var root in Browsers(profile))
         {
             var target = new AndCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
@@ -146,24 +259,19 @@ internal static class CatalogNavigation
             var info = root.Current;
             if (info.IsOffscreen || !info.IsEnabled || ProfileDocument(root) == null)
             {
-                if (loading) return false;
-                throw new InvalidOperationException("existing-profile-not-ready");
+                sawUnreadyProfile = true;
+                continue;
             }
-            selected = new IntPtr(info.NativeWindowHandle);
-            break;
+            var window = Window.FromBrowser(root);
+            if (ProfileDocument(window.Root) == null) throw new InvalidOperationException("profile-changed");
+            if (!loading) RefreshOvernightProfile(window);
+            return window;
         }
-        if (selected == IntPtr.Zero) return false;
-        if (GetForegroundWindow() != selected)
-        {
-            SetForegroundWindow(selected);
-            Thread.Sleep(250);
-        }
-        if (GetForegroundWindow() != selected || ProfileDocument(AutomationElement.FromHandle(selected)) == null)
-            throw new InvalidOperationException("profile-not-active");
-        return true;
+        if (sawUnreadyProfile && !loading) throw new InvalidOperationException("existing-profile-not-ready");
+        return null;
     }
 
-    private static bool FromOpenArticle(DesktopProfile? profile, string tesseract)
+    private static Window? FromOpenArticle(DesktopProfile? profile, string tesseract)
     {
         var publisher = new AndCondition(new PropertyCondition(AutomationElement.AutomationIdProperty, "js_name"),
             new PropertyCondition(AutomationElement.NameProperty, Account));
@@ -174,24 +282,30 @@ internal static class CatalogNavigation
             RestoreIfMinimized(root);
             var page = ArticlePage.InWindow(root, Account) ?? throw new InvalidOperationException("article-not-ready");
             source ??= page;
-            var window = Window.FromArticle(page);
-            if (!BrowserTabs.Select(window, Account, tesseract)) continue;
+            var window = Window.FromBrowser(root);
+            var selected = BrowserTabs.Select(window, Account, tesseract);
+            if (selected == null) continue;
             for (int attempt = 0; attempt < 20; attempt++)
             {
                 Thread.Sleep(150);
-                window.EnsureActive();
-                if (ProfileDocument(window.Root) != null) return true;
+                window.EnsureAvailable();
+                if (ProfileDocument(window.Root) != null && BrowserTabs.Snapshot(window).Any(tab => tab.Active && tab.Key == selected))
+                {
+                    RefreshOvernightProfile(window);
+                    return window;
+                }
             }
             throw new InvalidOperationException("profile-tab-not-confirmed");
         }
-        if (source == null) return false;
-        OpenPublisher(source);
-        return true;
+        if (source == null) return null;
+        var browser = ArticleWindow(source);
+        OpenPublisher(browser, source);
+        return browser;
     }
 
-    private static void OpenPublisher(ArticlePage source)
+    private static void OpenPublisher(Window articleWindow, ArticlePage source)
     {
-        var articleWindow = Window.FromArticle(source);
+        articleWindow.EnsureAvailable();
         var publisher = new AndCondition(new PropertyCondition(AutomationElement.AutomationIdProperty, "js_name"),
             new PropertyCondition(AutomationElement.NameProperty, Account));
         var link = source.Document.FindFirst(TreeScope.Descendants, publisher);
@@ -203,15 +317,18 @@ internal static class CatalogNavigation
         }
         uint tick = CatalogSearch.InputTick();
         var before = BrowserTabs.Snapshot(articleWindow);
-        if (ArticlePage.InWindow(articleWindow.Root, Account)?.Article != source.Article || CatalogSearch.InputTick() != tick)
+        var current = ArticlePage.InWindow(articleWindow.Root, Account);
+        if (current?.Article != source.Article || !Automation.Compare(current.Document, source.Document) ||
+            !link.Current.IsEnabled || link.Current.IsOffscreen || link.Current.Name != Account ||
+            !link.TryGetCurrentPattern(InvokePattern.Pattern, out var invoke) || CatalogSearch.InputTick() != tick)
             throw new InvalidOperationException("publisher-changed");
-        articleWindow.Invoke(link);
+        ((InvokePattern)invoke).Invoke();
         for (int attempt = 0; attempt < 20; attempt++)
         {
             Thread.Sleep(200);
-            if (GetForegroundWindow() != new IntPtr(articleWindow.Root.Current.NativeWindowHandle)) continue;
+            articleWindow.EnsureAvailable();
             if (ProfileDocument(articleWindow.Root) == null) continue;
-            ManagedTabs.Load()?.RememberNewProfile(articleWindow, before);
+            if (CatalogSearch.InputTick() == tick) ManagedTabs.Load()?.RememberNewProfile(articleWindow, before);
             return;
         }
         throw new InvalidOperationException("linked-profile-not-confirmed");
@@ -219,29 +336,24 @@ internal static class CatalogNavigation
 
     internal static ArticlePage RestoreArticle(ArticlePage source)
     {
-        var root = Ancestor(source.Document, AutomationElement.RootElement, "Chrome_WidgetWin_0");
-        if (!IsForeground(root) && source.Document.Current.IsKeyboardFocusable)
+        // Called only on a throttled recovery request. Keep ordinary polls in the
+        // background and never take focus from an active user.
+        uint tick = CatalogSearch.InputTick();
+        if (unchecked((uint)Environment.TickCount - tick) < 10_000) return source;
+        var window = ArticleWindow(source);
+        var root = window.Root;
+        if (!IsForeground(root))
         {
-            uint tick = CatalogSearch.InputTick();
-            var active = ArticlePage.InWindow(root, Account);
-            if (active?.Article != source.Article || !Automation.Compare(active.Document, source.Document) ||
-                !root.Current.IsEnabled || root.Current.IsOffscreen || CatalogSearch.InputTick() != tick)
-                throw new InvalidOperationException("recovery-target-changed");
-            try { active.Document.SetFocus(); }
-            catch (ElementNotEnabledException) { }
-            catch (InvalidOperationException) { }
-            Thread.Sleep(300);
-            if (IsForeground(root))
-            {
-                var focused = ArticlePage.InWindow(root, Account);
-                if (focused?.Article != source.Article) throw new InvalidOperationException("wrong-recovery-article");
-                return focused;
-            }
+            var view = BrowserTabs.ActiveView(root);
+            if (view == null || !TryFocusDocument(root, source.Document, view, tick)) return source;
+            var focused = ArticlePage.InWindow(root, Account);
+            if (focused?.Article != source.Article || !BrowserTabs.StillSelected(root, view))
+                throw new InvalidOperationException("wrong-recovery-article");
+            return focused;
         }
-        var window = Window.FromArticle(source);
         var previous = BrowserTabs.Snapshot(window);
-        if (previous.Length != 1 || ManagedTabs.Load() == null) return source;
-        OpenPublisher(source);
+        if (previous.Length != 1 || ManagedTabs.Load() == null || CatalogSearch.InputTick() != tick) return source;
+        OpenPublisher(window, source);
         var tabs = BrowserTabs.Snapshot(window);
         if (tabs.Length != 2 || ProfileDocument(window.Root) == null)
             throw new InvalidOperationException("unexpected-recovery-tabs");
@@ -252,7 +364,7 @@ internal static class CatalogNavigation
         for (int attempt = 0; attempt < 20; attempt++)
         {
             Thread.Sleep(120);
-            window.EnsureActive();
+            window.EnsureAvailable();
             if (!BrowserTabs.Snapshot(window).Any(tab => tab.Active && tab.Key == original.Key)) continue;
             var page = ArticlePage.InWindow(window.Root, Account);
             if (page == null) continue;
@@ -263,15 +375,7 @@ internal static class CatalogNavigation
         throw new InvalidOperationException("recovery-timeout");
     }
 
-    public static Window CatalogWindow(AutomationElement document)
-    {
-        var root = AutomationElement.FromHandle(GetForegroundWindow());
-        if (ProfileDocument(root) is not { } profile || !Automation.Compare(document, profile))
-            throw new InvalidOperationException("profile-changed");
-        return Window.FromBrowser(root);
-    }
-
-    public static string Open(string account, string? tesseract, DesktopProfile? profile)
+    public static (Window Browser, string Path) Open(string account, string? tesseract, DesktopProfile? profile)
     {
         if (account != Account || !Environment.UserInteractive) throw new InvalidOperationException("invalid-target");
         if (profile != null)
@@ -279,29 +383,40 @@ internal static class CatalogNavigation
             Window.ValidateProfile(profile);
             if (!profile.Standalone) throw new InvalidOperationException("standalone-profile-required");
         }
-        if (UseStandalone(profile)) return "reused";
-        if (FromOpenArticle(profile, tesseract ?? "")) return "reused";
-        var existingHandles = Browsers(profile).Select(root => root.Current.NativeWindowHandle).ToHashSet();
-        IntPtr main = CatalogSearch.FocusMain();
-        bool detached = DetachProfile(main);
-        bool searched = !detached;
-        if (searched) new CatalogSearch(Account, tesseract ?? "").SelectAccount(main);
         uint tick = CatalogSearch.InputTick();
-        for (int attempt = 0; attempt < 30; attempt++)
+        var existing = UseStandalone(profile) ?? FromOpenArticle(profile, tesseract ?? "");
+        if (existing != null) return (existing, "reused");
+        var existingHandles = Browsers(profile).Select(root => root.Current.NativeWindowHandle).ToHashSet();
+        IntPtr main = CatalogSearch.FocusMain(tick);
+        bool detached = DetachProfile(main, profile, tick);
+        bool searched = !detached;
+        if (searched) tick = new CatalogSearch(Account, tesseract ?? "").SelectAccount(main, tick);
+        var waiting = Stopwatch.StartNew();
+        long nextSidebarCheck = 0;
+        while (waiting.ElapsedMilliseconds < 7500)
         {
             Thread.Sleep(250);
             try
             {
-                if (UseStandalone(profile, loading: true))
+                if (UseStandalone(profile, loading: true) is { } opened)
                 {
-                    var root = AutomationElement.FromHandle(GetForegroundWindow());
-                    if (searched && !existingHandles.Contains(root.Current.NativeWindowHandle) && CatalogSearch.InputTick() == tick)
-                        ManagedTabs.Load()?.RememberNewProfile(Window.FromBrowser(root), []);
-                    return detached ? "detached" : "opened";
+                    // Observing a verified standalone profile needs no mouse
+                    // ownership. Never claim a tab after intervening input.
+                    if (searched && CatalogSearch.InputTick() == tick &&
+                        !existingHandles.Contains(opened.Root.Current.NativeWindowHandle))
+                        ManagedTabs.Load()?.RememberNewProfile(opened, []);
+                    return (opened, detached ? "detached" : "opened");
                 }
-                if (!detached && GetForegroundWindow() == main) detached = DetachProfile(main);
+                if (!detached && GetForegroundWindow() == main && CatalogSearch.InputTick() == tick &&
+                    waiting.ElapsedMilliseconds >= nextSidebarCheck)
+                {
+                    nextSidebarCheck = waiting.ElapsedMilliseconds + 750;
+                    detached = DetachProfile(main, profile, tick);
+                }
             }
             catch (ElementNotAvailableException) { }
+            // A newly detached window may expose the document before its tab strip.
+            catch (InvalidOperationException error) when (error.Message == "ambiguous-tab-strip") { }
         }
         throw new InvalidOperationException("standalone-not-confirmed");
     }

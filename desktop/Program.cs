@@ -1,10 +1,30 @@
 using System;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 
 internal static class Program
 {
+    // One request per helper process. Keep only the most recent manual selection,
+    // including the stage that was running if the parent timed out.
+    private static string? selectionStage;
+
+    internal static void SelectionStage(string stage, string result = "running")
+    {
+        if (selectionStage == null) return;
+        selectionStage = stage;
+        var directory = Environment.GetEnvironmentVariable("WCC_RUNTIME_DIR");
+        if (string.IsNullOrEmpty(directory) || !Path.IsPathFullyQualified(directory)) return;
+        try
+        {
+            var record = new { at = DateTimeOffset.UtcNow, stage, result };
+            File.WriteAllText(Path.Combine(directory, "last-prepare.json"), JsonSerializer.Serialize(record));
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
     [MTAThread]
     private static void Main()
     {
@@ -26,16 +46,37 @@ internal static class Program
                 }
                 catch (AbandonedMutexException) { }
             }
-            try { Execute(request, options); }
+            try
+            {
+                if (request.Operation == "prepare") selectionStage = "profile";
+                Execute(request, options);
+                if (selectionStage != null) SelectionStage(selectionStage, "verified");
+            }
+            catch (Exception error) when (selectionStage != null)
+            {
+                var code = error is InvalidOperationException &&
+                    System.Text.RegularExpressions.Regex.IsMatch(error.Message, @"A[a-z0-9-]{1,64}z")
+                    ? error.Message : "failed";
+                SelectionStage(selectionStage, code);
+                throw;
+            }
             finally { if (navigating) navigation.ReleaseMutex(); }
         }
-        catch (InvalidOperationException error) when (error.Message is "multiple-candidates" or "navigation-in-progress")
+        catch (InvalidOperationException error) when (System.Text.RegularExpressions.Regex.IsMatch(error.Message, "^[a-z0-9-]+$"))
         {
-            Console.Write(JsonSerializer.Serialize(new { status = error.Message }, options));
+            var status = error.Message is "multiple-candidates" or "navigation-in-progress" ? error.Message : "unreadable";
+            Console.Write(JsonSerializer.Serialize(new { status, reason = error.Message }, options));
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            Console.Write("{\"status\":\"unreadable\"}");
+            var reason = error switch
+            {
+                System.Windows.Automation.ElementNotAvailableException => "element-unavailable",
+                System.Runtime.InteropServices.COMException => "automation-failed",
+                InvalidOperationException => "control-not-confirmed",
+                _ => "desktop-failed"
+            };
+            Console.Write(JsonSerializer.Serialize(new { status = "unreadable", reason }, options));
         }
     }
 
@@ -63,6 +104,7 @@ internal static class Program
         {
             var page = request.Operation == "article-status" ? ArticlePage.Find(request.Account, request.Profile) : ProfileArticles.Prepare(request);
             if (page == null) throw new InvalidOperationException("no-article");
+            SelectionStage("comments");
             var comments = page.Comments();
             if (request.Operation != "article-status" && comments == null)
             {
@@ -75,7 +117,7 @@ internal static class Program
         }
         if (request.Operation == "open-catalog")
         {
-            var path = CatalogNavigation.Open(request.Account, request.Tesseract, request.Profile);
+            var path = CatalogNavigation.Open(request.Account, request.Tesseract, request.Profile).Path;
             Console.Write(JsonSerializer.Serialize(new { status = "standalone", path }, options));
             return;
         }

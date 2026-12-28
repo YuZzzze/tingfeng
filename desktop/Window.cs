@@ -22,11 +22,13 @@ internal sealed class Window
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint relation);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out NativeRect bounds);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect { public int Left, Top, Right, Bottom; }
 
     private readonly IntPtr handle;
+    private readonly int processId;
     private readonly DesktopProfile profile;
     public AutomationElement Root { get; }
     public bool Standalone => profile.Standalone;
@@ -52,30 +54,44 @@ internal sealed class Window
         using var identity = WindowsIdentity.GetCurrent();
         var profile = new DesktopProfile(identity.User?.Value ?? "", process.MainModule?.FileName ?? "", root.Current.ClassName, new());
         if (!profile.Standalone) throw new InvalidOperationException("unexpected-browser");
-        var window = new Window(profile);
+        var window = new Window(profile, new IntPtr(root.Current.NativeWindowHandle));
         if (!Automation.Compare(window.Root, root)) throw new InvalidOperationException("browser-changed");
         return window;
     }
 
-    public Window(DesktopProfile profile)
+    public Window(DesktopProfile profile) : this(profile, GetForegroundWindow()) => EnsureActive();
+
+    private Window(DesktopProfile profile, IntPtr handle)
     {
         this.profile = profile;
         ValidateProfile(profile);
-        handle = GetForegroundWindow();
+        this.handle = handle;
         if (handle == IntPtr.Zero) throw new InvalidOperationException();
         Root = AutomationElement.FromHandle(handle);
-        using var owner = Process.GetProcessById(Root.Current.ProcessId);
+        processId = Root.Current.ProcessId;
+        using var owner = Process.GetProcessById(processId);
         if (owner.ProcessName is not ("Weixin" or "WeChat" or "WeixinAppEx" or "WeChatAppEx") ||
             !string.Equals(owner.MainModule?.FileName, profile.Executable, StringComparison.OrdinalIgnoreCase) ||
             owner.SessionId != Process.GetCurrentProcess().SessionId || Root.Current.ClassName != profile.WindowClass)
             throw new InvalidOperationException();
-        EnsureActive();
+        EnsureAvailable();
+    }
+
+    // UI Automation can address a specific browser even when another program has focus.
+    // Screen pixels and physical input still require EnsureActive / EnsureClear.
+    public void EnsureAvailable()
+    {
+        if (GetWindowThreadProcessId(handle, out var current) == 0 || current != processId ||
+            Root.Current.NativeWindowHandle != handle || Root.Current.IsOffscreen || !Root.Current.IsEnabled ||
+            !HasVisibleArea(handle))
+            throw new InvalidOperationException("browser-changed");
     }
 
     public void EnsureActive()
     {
-        if (GetForegroundWindow() != handle || Root.Current.IsOffscreen || !Root.Current.IsEnabled)
-            throw new InvalidOperationException();
+        EnsureAvailable();
+        if (GetForegroundWindow() != handle)
+            throw new InvalidOperationException("foreground-changed");
     }
 
     public string Id(string role)
@@ -124,11 +140,14 @@ internal sealed class Window
         ((InvokePattern)control.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
     }
 
+    internal static bool HasVisibleArea(IntPtr window) => IsWindowVisible(window) &&
+        GetWindowRect(window, out var rect) && rect.Right > rect.Left && rect.Bottom > rect.Top;
+
     public static Rectangle VisibleBounds(AutomationElement element)
     {
         var rect = element.Current.BoundingRectangle;
         if (element.Current.IsOffscreen || rect.IsEmpty || rect.Width < 1 || rect.Height < 1)
-            throw new InvalidOperationException();
+            throw new InvalidOperationException("bounds-unavailable");
         return Rectangle.FromLTRB((int)Math.Floor(rect.Left), (int)Math.Floor(rect.Top),
             (int)Math.Ceiling(rect.Right), (int)Math.Ceiling(rect.Bottom));
     }
@@ -137,15 +156,15 @@ internal sealed class Window
     {
         EnsureActive();
         if (!VisibleBounds(Root).Contains(area) || !System.Windows.Forms.Screen.FromRectangle(area).Bounds.Contains(area))
-            throw new InvalidOperationException();
+            throw new InvalidOperationException("region-outside-window");
         const uint previousWindow = 3;
         var visited = new HashSet<IntPtr>();
         for (var other = GetWindow(handle, previousWindow); other != IntPtr.Zero; other = GetWindow(other, previousWindow))
         {
-            if (!visited.Add(other)) throw new InvalidOperationException();
+            if (!visited.Add(other)) throw new InvalidOperationException("window-order-changed");
             if (!IsWindowVisible(other)) continue;
             if (!GetWindowRect(other, out var rect) || area.IntersectsWith(Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom)))
-                throw new InvalidOperationException();
+                throw new InvalidOperationException("region-obscured");
         }
     }
 }

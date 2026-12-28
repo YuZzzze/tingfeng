@@ -15,12 +15,10 @@ internal static class CrashRecovery
             ? Path.Combine(directory, "article-view.json") : null;
     }
 
-    public static void Remember(AutomationElement root, Article article)
+    public static void Remember(AutomationElement root, Article article, BrowserTabs.View view)
     {
         var file = CheckpointPath();
         if (file == null) return;
-        var view = BrowserTabs.ActiveView(root);
-        if (view == null) return;
         var record = JsonSerializer.Serialize(new Checkpoint(article, view));
         if (File.Exists(file) && File.ReadAllText(file) == record) return;
         if (ArticlePage.InWindow(root, article.Account)?.Article != article || BrowserTabs.ActiveView(root) != view)
@@ -29,13 +27,23 @@ internal static class CrashRecovery
         File.Move(file + ".tmp", file, true);
     }
 
+    private static Checkpoint? ReadCheckpoint(string file) => JsonSerializer.Deserialize<Checkpoint>(File.ReadAllText(file));
+
+    internal static string? VerifiedTab(Article target)
+    {
+        var file = CheckpointPath();
+        if (file == null || !File.Exists(file)) return null;
+        var saved = ReadCheckpoint(file);
+        return saved?.Article == target ? saved.View.TabKey : null;
+    }
+
     private static bool Matches(BrowserTabs.View view, Article target)
     {
         var file = CheckpointPath();
         if (file == null) return false;
         if (!File.Exists(file))
             return view.TabKey != null && ManagedTabs.Load()?.Owns(view.TabKey, target) == true;
-        var saved = JsonSerializer.Deserialize<Checkpoint>(File.ReadAllText(file));
+        var saved = ReadCheckpoint(file);
         if (saved?.Article != target) return false;
         if (view.TabKey != null && saved.View.TabKey != null) return view.TabKey == saved.View.TabKey;
         return view.Single && saved.View.Single && view.ContentKey == saved.View.ContentKey;

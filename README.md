@@ -51,4 +51,4 @@ dotnet build desktop/WechatDesktop.csproj -c Release
 ./ops/Test-Installers.ps1
 ```
 
-产物位于 `release`。推送到 `main` 或手动运行 **Windows installers** 只构建和校验，不更新下载页。维护者推送与软件版本一致的 `vX.Y.Z` 标签后，工作流才会在校验两个安装包及其上传摘要后公开发布。
+产物位于 `release`。推送到 `main` 或在 `main` 手动运行 **Windows installers** 只构建和校验，不更新下载页。维护者在 `main` 推送构建成功后，为当前提交推送与软件版本一致的 `vX.Y.Z` 标签。标签只复用该次推送已验证的两个安装包，不再打包；手动构建不能替代推送构建。产物保留一天，缺失、过期或已有同名版本时停止发布。工作流核对两款安装包及其上传摘要后才将草稿公开。

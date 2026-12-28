@@ -6,7 +6,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { control, events, status, type Mode } from './control.ts';
 import { packageRoot, runtimeDirectory } from './paths.ts';
 import { publicSettings, configureLocal, settings } from './settings.ts';
-import { inspectArticle, windowsWechat } from './desktop.ts';
+import { inspectArticle, navigationExitCodes, windowsWechat } from './desktop.ts';
 import { isBound, isConfigured, qqDirectory, readIdentity } from './qq-store.ts';
 import { Journal } from './journal.ts';
 import { privateDelivery, recipientBinding } from './qq-client.ts';
@@ -164,8 +164,15 @@ function command(file: string, args: string[], input?: string): Promise<string> 
     child.stdin.on('error', () => {}).end(input);
     child.on('error', () => reject(new Error('operation-failed')));
     child.on('close', code => {
-      if (code !== 0) reject(new Error(file === botCli ? 'bot-failed' : 'article-unavailable'));
-      else resolve(output.trim());
+      if (code === 0) return resolve(output.trim());
+      if (file === botCli) return reject(new Error('bot-failed'));
+      if (args[0] === 'prepare' || args[0] === 'open-catalog') {
+        if (child.killed) return reject(new Error('desktop-timeout'));
+        for (const [reason, exitCode] of navigationExitCodes) {
+          if (code === exitCode) return reject(new Error(reason));
+        }
+      }
+      reject(new Error('article-unavailable'));
     });
   });
 }

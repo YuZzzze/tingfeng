@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -6,44 +7,103 @@ using System.Windows.Automation;
 
 internal static class LiveArticle
 {
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool PostMessage(IntPtr window, uint message, IntPtr key, IntPtr data);
-
     private static bool Transient(Exception error) => error is ElementNotAvailableException or COMException or InvalidOperationException;
 
-    private static ArticlePage? Reload(ArticlePage page, DesktopProfile profile)
+    private static bool SendRefresh(AutomationElement root, ArticlePage page, BrowserTabs.View view)
     {
+        var current = ArticlePage.InWindow(root, page.Article.Account);
+        return current?.Article == page.Article && Automation.Compare(current.Document, page.Document) &&
+            BrowserTabs.PostRefresh(root, view);
+    }
+
+    private static ArticlePage? Reload(ArticlePage page, DesktopProfile profile, out bool refreshed, out string reason)
+    {
+        refreshed = false;
+        reason = "refresh-request-denied";
         var root = CatalogNavigation.Browsers(profile).Single(browser =>
             ArticlePage.InWindow(browser, page.Article.Account)?.Article == page.Article);
-        if (root.Current.BoundingRectangle.IsEmpty) return null;
-        CrashRecovery.Remember(root, page.Article);
-        var handle = new IntPtr(root.Current.NativeWindowHandle);
+        CatalogNavigation.RestoreIfMinimized(root);
+        var view = BrowserTabs.ActiveView(root);
+        if (view == null)
+        {
+            reason = "refresh-view-unknown";
+            return null;
+        }
+        CrashRecovery.Remember(root, page.Article, view);
         var initial = page.Document.GetRuntimeId();
         var header = new PropertyCondition(AutomationElement.AutomationIdProperty, "js_name");
         var originalHeader = page.Document.FindFirst(TreeScope.Descendants, header)?.GetRuntimeId();
-        const uint keyDown = 0x100, keyUp = 0x101;
-        const int refreshKey = 0x74;
-        if (handle == IntPtr.Zero || !root.Current.IsEnabled || root.Current.IsOffscreen ||
-            !PostMessage(handle, keyDown, refreshKey, 0x3F0001) || !PostMessage(handle, keyUp, refreshKey, unchecked((int)0xC03F0001)))
-            return null;
-        for (int attempt = 0; attempt < 36; attempt++)
+        bool Unchanged(ArticlePage current) => current.Document.GetRuntimeId().SequenceEqual(initial) &&
+            (originalHeader == null || current.Document.FindFirst(TreeScope.Descendants, header)?.GetRuntimeId().SequenceEqual(originalHeader) != false);
+        uint tick = CatalogSearch.InputTick();
+        if (!SendRefresh(root, page, view)) return null;
+        var elapsed = Stopwatch.StartNew();
+        long deadline = 9000;
+        reason = "refresh-not-observed";
+        bool mayRetry = originalHeader != null;
+        while (elapsed.ElapsedMilliseconds < deadline)
         {
             Thread.Sleep(225);
             try
             {
                 var fresh = ArticlePage.InWindow(root, page.Article.Account);
-                if (fresh == null) continue;
-                if (fresh.Article != page.Article) return null;
-                if (fresh.Document.GetRuntimeId().SequenceEqual(initial) && (originalHeader == null ||
-                    fresh.Document.FindFirst(TreeScope.Descendants, header)?.GetRuntimeId().SequenceEqual(originalHeader) != false))
+                if (fresh == null)
                 {
-                    if (attempt == 17 && !CatalogNavigation.IsForeground(root)) CatalogNavigation.ActivateArticle(fresh);
+                    reason = "refresh-document-unavailable";
+                    mayRetry = false;
                     continue;
                 }
+                if (fresh.Article != page.Article)
+                {
+                    reason = "refresh-article-changed";
+                    return null;
+                }
+                if (Unchanged(fresh))
+                {
+                    if (!mayRetry || elapsed.ElapsedMilliseconds < 3100) continue;
+                    mayRetry = false;
+                    // Some background Chromium tabs ignore F5 until the document
+                    // regains focus. Never focus on a user's intervening input.
+                    reason = "refresh-tab-changed";
+                    if (!BrowserTabs.StillSelected(root, view)) return null;
+                    reason = "refresh-input-changed";
+                    if (CatalogSearch.InputTick() != tick) continue;
+                    bool focused = CatalogNavigation.TryFocusDocument(root, fresh.Document, view, tick);
+                    // UIA SetFocus can itself change the last-input timestamp. Once
+                    // it settles, watch for new input during the identity recheck.
+                    uint retryTick = focused ? CatalogSearch.InputTick() : tick;
+                    var retry = ArticlePage.InWindow(root, page.Article.Account);
+                    if (retry == null || !Unchanged(retry)) continue;
+                    if (CatalogSearch.InputTick() != retryTick) continue;
+                    reason = "refresh-document-changed";
+                    if (retry.Article != page.Article || !Automation.Compare(fresh.Document, retry.Document)) return null;
+                    reason = "refresh-retry-denied";
+                    if (!SendRefresh(root, retry, view)) return null;
+                    reason = focused ? "refresh-after-focus-unconfirmed" : "refresh-retry-unconfirmed";
+                    deadline = Math.Min(12_000, elapsed.ElapsedMilliseconds + 8_000);
+                    continue;
+                }
+                mayRetry = false;
+                if (!BrowserTabs.StillSelected(root, view))
+                {
+                    refreshed = false;
+                    reason = "refresh-tab-changed";
+                    return null;
+                }
+                refreshed = true;
+                reason = "refresh-comments-incomplete";
                 if (fresh.Comments() != null)
                 {
                     Thread.Sleep(400);
-                    return fresh;
+                    var settled = ArticlePage.InWindow(root, page.Article.Account);
+                    if (settled == null || Unchanged(settled)) continue;
+                    if (settled.Article != page.Article || !BrowserTabs.StillSelected(root, view))
+                    {
+                        refreshed = false;
+                        reason = "refresh-target-changed";
+                        return null;
+                    }
+                    return settled;
                 }
             }
             catch (Exception error) when (Transient(error)) { }
@@ -96,16 +156,21 @@ internal static class LiveArticle
             catch (Exception error) when (Transient(error)) { }
         }
         if (page == null && request.Operation == "read")
-            return CrashRecovery.Check(profile, target, reload: false) ?? new { status = "unreadable" };
+        {
+            var crash = CrashRecovery.Check(profile, target, reload: false);
+            if (crash != null) return crash;
+            page = ManagedTabs.Load()?.ResumeFromProfile(profile, target);
+        }
         if (page == null) return new { status = "unreadable" };
         if (page.Article != target) return new { status = "wrong-article" };
         if (request.Operation == "read")
         {
             if (request.Recover) page = CatalogNavigation.RestoreArticle(page);
             if (page.Article != target) return new { status = "wrong-article" };
-            var fresh = Reload(page, profile);
+            var fresh = Reload(page, profile, out bool refreshed, out string reason);
             if (fresh == null)
-                return CrashRecovery.Check(profile, target, reload: false) ?? new { status = "refresh-unconfirmed" };
+                return CrashRecovery.Check(profile, target, reload: false) ??
+                    new { status = refreshed ? "partial" : "refresh-unconfirmed", reason };
             page = fresh;
         }
         var comments = Load(page);

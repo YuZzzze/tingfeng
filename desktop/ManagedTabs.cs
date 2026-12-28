@@ -59,7 +59,7 @@ internal sealed class ManagedTabs
     {
         for (int attempt = 0; attempt < 12; attempt++)
         {
-            window.EnsureActive();
+            window.EnsureAvailable();
             if (BrowserTabs.Snapshot(window).Single(tab => tab.Active).Key == key)
             {
                 var page = ArticlePage.InWindow(window.Root, article.Account);
@@ -70,8 +70,29 @@ internal sealed class ManagedTabs
         throw new InvalidOperationException("tab-identity-mismatch");
     }
 
+    internal ArticlePage? ResumeFromProfile(DesktopProfile profile, Article target)
+    {
+        uint tick = CatalogSearch.InputTick();
+        if (unchecked((uint)Environment.TickCount - tick) < 10_000) return null;
+        // A user-opened tab can be resumed by its exact last verified key. This
+        // does not add it to owned, which alone grants permission to close it.
+        var verified = CrashRecovery.VerifiedTab(target);
+        var match = CatalogNavigation.Browsers(profile)
+            .Where(root => !root.Current.IsOffscreen && root.Current.IsEnabled && CatalogNavigation.ProfileDocument(root) != null)
+            .Select(Window.FromBrowser)
+            .SelectMany(window => BrowserTabs.Snapshot(window)
+                .Where(tab => !tab.Active && (verified != null ? tab.Key == verified : Owns(tab.Key, target)))
+                .Select(tab => new { Window = window, Tab = tab }))
+            .SingleOrDefault();
+        if (match == null || CatalogNavigation.ProfileDocument(match.Window.Root) == null || CatalogSearch.InputTick() != tick)
+            return null;
+        BrowserTabs.SelectKnown(match.Window, match.Tab);
+        return VerifySelected(match.Window, match.Tab.Key, target);
+    }
+
     private static void CloseOld(Window window, BrowserTabs.Tab old, Article? previous, string current)
     {
+        window.EnsureActive();
         BrowserTabs.SelectKnown(window, old);
         uint tick = CatalogSearch.InputTick();
         for (int attempt = 0; attempt < 15; attempt++)
@@ -107,11 +128,14 @@ internal sealed class ManagedTabs
         var tabs = BrowserTabs.Snapshot(window);
         string home = before.Single(tab => tab.Active).Key;
         string current = tabs.Single(tab => tab.Active).Key;
-        if (home == current || !before.All(item => tabs.Any(tab => tab.Key == item.Key)) ||
+        bool firstSplit = created && before.Length == 1 && home.StartsWith("single:") && tabs.Length == 2;
+        if (home == current || (!firstSplit && !before.All(item => tabs.Any(tab => tab.Key == item.Key))) ||
             ArticlePage.InWindow(window.Root, page.Article.Account)?.Article != page.Article)
             throw new InvalidOperationException("unexpected-article-window");
         if (created && tabs.Length == before.Length + 1 && !before.Any(tab => tab.Key == current))
             Remember(window, current, page.Article);
+        // Closing a tab still requires a clear foreground surface. Keep it until safe.
+        if (!CatalogNavigation.IsForeground(window.Root)) return page;
         foreach (var key in tabs.Select(tab => tab.Key).Where(key => key != current && owned.ContainsKey(key)).OrderBy(key => key == home))
         {
             var previous = owned[key];

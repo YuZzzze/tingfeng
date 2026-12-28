@@ -13,6 +13,7 @@ interface Observation {
     'wrong-article' | 'login-required' | 'unreadable' | 'crashed' | 'refresh-requested' |
     'prepared' | 'late-baseline' | 'monitoring' | 'interrupted' | 'comment-identity-conflict' | 'poll-failed' |
     'observing' | 'partial' | 'refresh-unconfirmed' | 'navigation-in-progress' | 'paused';
+  detail?: string;
   newComments?: number;
   unmatchedImages?: number;
   articleStats?: { publishedAt: number; rows: number; authors: number };
@@ -138,7 +139,7 @@ export async function runMonitor(options: MonitorOptions, signal: AbortSignal): 
     const list = previous ? null : await wechat.listArticles(account);
     if (list?.loginRequired) return { status: 'login-required' };
     const target = list ? latestArticle(list, Date.now()) : previous;
-    if (!target) return { status: 'article-unknown' };
+    if (!target) return { status: 'article-unknown', ...(list?.detail ? { detail: list.detail } : {}) };
     if (signal.aborted) return { status: 'interrupted' };
     const page = await wechat.readPage(target);
     const readAt = Date.now();

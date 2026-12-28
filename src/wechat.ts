@@ -13,6 +13,7 @@ export interface ArticleList {
   complete: boolean;
   articles: readonly Article[];
   loginRequired?: boolean;
+  detail?: string;
 }
 
 export interface CommentRow {

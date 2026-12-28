@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -44,16 +45,29 @@ internal static class ProfileArticles
         var items = new List<Item>();
         DateOnly? day = null;
         bool inList = false;
+        // Fetch each list snapshot in one UIA request, not one round trip per
+        // property while the page is still rendering.
+        var cache = new CacheRequest();
+        cache.Add(AutomationElement.ControlTypeProperty);
+        cache.Add(AutomationElement.NameProperty);
+        cache.Add(AutomationElement.ClassNameProperty);
+        cache.Add(AutomationElement.IsOffscreenProperty);
+        using var active = cache.Activate();
         foreach (AutomationElement element in document.FindAll(TreeScope.Descendants, Condition.TrueCondition))
         {
-            var info = element.Current;
+            var info = element.Cached;
             if (info.ControlType == ControlType.TabItem && info.Name == "文章" && info.ClassName.Split(' ').Contains("active"))
                 inList = true;
             if (!inList || info.ControlType == ControlType.TabItem) continue;
             if (info.ClassName.StartsWith("os-scrollbar")) break;
             if (info.ControlType == ControlType.Text)
             {
-                if (info.Name is "没有更多" or "已无更多" || (info.Name == "正在加载..." && info.IsOffscreen)) break;
+                if (info.Name is "没有更多" or "已无更多") break;
+                if (info.Name is "正在加载..." or "正在加载…")
+                {
+                    if (info.IsOffscreen) break;
+                    throw new InvalidOperationException("list-loading");
+                }
                 day = Day(info.Name.Trim(), now);
                 continue;
             }
@@ -63,21 +77,50 @@ internal static class ProfileArticles
             if (title.Length == 0 || day > DateOnly.FromDateTime(now.DateTime)) throw new InvalidOperationException("invalid-list-item");
             items.Add(new Item(day.Value, title, element));
         }
-        if (items.Count < 2 || items[0].Button.Current.IsOffscreen) throw new InvalidOperationException("list-not-at-top");
+        if (items.Count < 2) throw new InvalidOperationException("list-loading");
+        if (items[0].Button.Cached.IsOffscreen) throw new InvalidOperationException("list-not-at-top");
         return items.ToArray();
     }
 
-    private static Item[] Candidates(AutomationElement document, DateOnly? sample)
+    private static Item Choose(Item[] items, DateOnly? sample)
     {
-        Thread.Sleep(550);
-        var first = Read(document);
-        Thread.Sleep(220);
-        var second = Read(document);
-        if (!first.Select(entry => (entry.Day, entry.Title)).SequenceEqual(second.Select(entry => (entry.Day, entry.Title))))
-            throw new InvalidOperationException("list-changing");
-        var day = sample ?? second.Max(entry => entry.Day);
-        if (second[^1].Day >= day) throw new InvalidOperationException("day-incomplete");
-        return second.Where(entry => entry.Day == day).ToArray();
+        var day = sample ?? items.Max(entry => entry.Day);
+        if (items[^1].Day >= day) throw new InvalidOperationException("day-incomplete");
+        var matches = items.Where(entry => entry.Day == day).ToArray();
+        if (matches.Length == 0) throw new InvalidOperationException("no-candidates");
+        if (matches.Length > 1) throw new InvalidOperationException("multiple-candidates");
+        return matches[0];
+    }
+
+    private static (AutomationElement Document, Item Candidate) Candidate(Window window, DateOnly? sample)
+    {
+        var document = CatalogNavigation.ArticlesTab(window);
+        Program.SelectionStage("article-list");
+        var timer = Stopwatch.StartNew();
+        Item[]? previous = null;
+        while (timer.ElapsedMilliseconds < 3500)
+        {
+            Thread.Sleep(250);
+            window.EnsureAvailable();
+            try
+            {
+                var current = CatalogNavigation.ProfileDocument(window.Root);
+                if (current == null) { previous = null; continue; }
+                var items = Read(current);
+                if (previous != null && Automation.Compare(current, document) &&
+                    previous.Select(item => (item.Day, item.Title))
+                    .SequenceEqual(items.Select(item => (item.Day, item.Title))))
+                    return (current, Choose(items, sample));
+                document = current;
+                previous = items;
+            }
+            catch (ElementNotAvailableException) { previous = null; }
+            catch (InvalidOperationException error) when (error.Message is "list-loading" or "day-incomplete")
+            {
+                previous = null;
+            }
+        }
+        throw new InvalidOperationException("list-changing");
     }
 
     public static ArticlePage Prepare(Request request)
@@ -95,25 +138,37 @@ internal static class ProfileArticles
                 return opened;
             }
         }
-        CatalogNavigation.Open(request.Account, request.Tesseract, request.Profile);
-        var document = CatalogNavigation.ArticlesTab();
-        var items = Candidates(document, sample);
-        if (items.Length == 0) throw new InvalidOperationException("no-candidates");
-        if (items.Length > 1) throw new InvalidOperationException("multiple-candidates");
-        var candidate = items[0];
-        var window = CatalogNavigation.CatalogWindow(document);
+        Program.SelectionStage("profile");
+        var window = CatalogNavigation.Open(request.Account, request.Tesseract, request.Profile).Browser;
+        Program.SelectionStage("articles-tab");
+        var (document, candidate) = Candidate(window, sample);
+        if (CatalogNavigation.ProfileDocument(window.Root) is not { } current || !Automation.Compare(document, current))
+            throw new InvalidOperationException("profile-changed");
+        Program.SelectionStage("article-tabs");
         var before = BrowserTabs.Snapshot(window);
         var managed = ManagedTabs.Load();
         var existing = ArticlePage.Find(request.Account, request.Profile, candidate.Day);
         if (existing != null && existing.Matches(candidate))
         {
-            var root = CatalogNavigation.ActivateArticle(existing);
-            if (managed != null && Automation.Compare(root, window.Root))
+            var articleWindow = CatalogNavigation.ArticleWindow(existing);
+            if (managed != null && Automation.Compare(articleWindow.Root, window.Root))
                 return managed.Finish(window, before, existing, false, sample.HasValue);
             return existing;
         }
-        bool created = !BrowserTabs.Select(window, candidate.Title, request.Tesseract ?? "");
-        if (created) CatalogNavigation.OpenItem(document, candidate);
+        var selected = BrowserTabs.Select(window, candidate.Title, request.Tesseract ?? "");
+        if (selected == null)
+        {
+            Program.SelectionStage("open-article");
+            // Reading other tab labels may require OCR. Recheck the list immediately
+            // before invoking a button in case a new article arrived in the meantime.
+            var latest = Choose(Read(document), sample);
+            if (latest.Day != candidate.Day || latest.Title != candidate.Title)
+                throw new InvalidOperationException("list-changing");
+            // A re-render can replace the button. Invoke only the fresh, unique
+            // result from the same verified profile and list.
+            CatalogNavigation.OpenItem(window, document, latest);
+        }
+        Program.SelectionStage("article-detail");
         Article? lastRead = null;
         for (int attempt = 0; attempt < 20; attempt++)
         {
@@ -121,7 +176,7 @@ internal static class ProfileArticles
             ArticlePage? page;
             try
             {
-                window.EnsureActive();
+                window.EnsureAvailable();
                 page = ArticlePage.InWindow(window.Root, request.Account);
             }
             catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException)
@@ -131,7 +186,9 @@ internal static class ProfileArticles
             }
             if (page == null || !page.Matches(candidate)) { lastRead = null; continue; }
             if (lastRead != page.Article) { lastRead = page.Article; continue; }
-            return managed?.Finish(window, before, page, created, sample.HasValue) ?? page;
+            if (selected != null && !BrowserTabs.Snapshot(window).Any(tab => tab.Active && tab.Key == selected))
+                throw new InvalidOperationException("tab-changed");
+            return managed?.Finish(window, before, page, selected == null, sample.HasValue) ?? page;
         }
         throw new InvalidOperationException("candidate-not-confirmed");
     }

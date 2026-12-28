@@ -31,6 +31,27 @@ interface Pixels {
 }
 
 const helper = fileURLToPath(new URL('../desktop/bin/Release/net10.0-windows/WechatDesktop.exe', import.meta.url));
+// Only these public outcomes cross the CLI boundary. Never forward helper output or stderr.
+export const navigationExitCodes = new Map([
+  ['wechat-not-responding', 10], ['desktop-timeout', 11], ['search-unconfirmed', 12],
+  ['input-changed', 13], ['navigation-in-progress', 14], ['activation-failed', 15],
+  ['wechat-main-not-unique', 16], ['search-not-found', 17], ['no-search-panel', 18],
+  ['search-focus-missing', 19], ['unverified-search-panel', 20], ['results-not-visible', 21],
+  ['account-section-not-unique', 22], ['account-not-unique', 23], ['search-still-open', 24],
+  ['standalone-not-confirmed', 25], ['point-unavailable', 26], ['input-failed', 27],
+  ['result-changed', 28], ['unexpected-window-size', 29], ['ocr-failed', 30],
+  ['sidebar-not-verified', 31], ['region-obscured', 32],
+]);
+
+function checkNavigation(result: { status: string; reason?: string }) {
+  const reason = result.reason ?? result.status;
+  if (navigationExitCodes.has(reason)) throw new Error(reason);
+  if (reason === 'ocr-timeout') throw new Error('desktop-timeout');
+  if (reason === 'row-unavailable') throw new Error('account-not-unique');
+  if (reason === 'window-changed') throw new Error('input-changed');
+  if (['ocr-unconfigured', 'ocr-start-failed'].includes(reason)) throw new Error('ocr-failed');
+  if (['restore-button-not-unique', 'sidebar-changed'].includes(reason)) throw new Error('sidebar-not-verified');
+}
 const catalogRoles = [
   'openCatalog', 'catalog', 'catalogAccount', 'catalogReady', 'catalogCount', 'articlePrefix',
   'itemId', 'itemTime', 'account', 'articleId', 'publishedAt',
@@ -56,7 +77,8 @@ function execute(binary: string, args: string[], input: Uint8Array, signal: Abor
     const child = execFile(binary, args, {
       windowsHide: true, shell: false, env, signal, timeout: 20_000, maxBuffer: 24 * 1024 * 1024, encoding: 'utf8',
     }, (error, stdout) => {
-      if (error) reject(new Error('desktop-process-failed'));
+      if (error && (error.killed || signal.reason?.name === 'TimeoutError')) reject(new Error('desktop-timeout'));
+      else if (error) reject(new Error('desktop-process-failed'));
       else resolve(stdout);
     });
     child.stdin?.on('error', () => reject(new Error('desktop-pipe-failed')));
@@ -94,7 +116,7 @@ export async function openCatalog(signal: AbortSignal, profile?: DesktopProfile,
   const tesseract = configuredOcr || toolPath('ocr', 'tesseract.exe');
   const input = Buffer.from(JSON.stringify({ profile, account, operation: 'open-catalog', tesseract }));
   const result = JSON.parse(await execute(helper, [], input, signal));
-  if (result.status === 'navigation-in-progress') throw new Error(result.status);
+  checkNavigation(result);
   if (result.status !== 'standalone' || !['reused', 'detached', 'opened'].includes(result.path)) {
     throw new Error('catalog-not-confirmed');
   }
@@ -126,6 +148,7 @@ export async function inspectArticle(operation: Inspection, signal: AbortSignal,
   const tesseract = configuredOcr || toolPath('ocr', 'tesseract.exe');
   const input = Buffer.from(JSON.stringify({ profile, account, operation, tesseract, sampleDay }));
   const result = JSON.parse(await execute(helper, [], input, signal)) as ArticleReport;
+  if (operation === 'prepare') checkNavigation(result);
   if (result.status === 'multiple-candidates' || result.status === 'navigation-in-progress') throw new Error(result.status);
   if (result.status !== 'verified' || !result.article || !/^[0-9a-f]{64}$/.test(result.article.id) ||
       !latestArticle({ complete: true, articles: [result.article] }, Date.now()) || !result.title?.trim() ||
@@ -169,12 +192,17 @@ export function windowsWechat(profile: DesktopProfile, configuredOcr: string | u
   return {
     async listArticles(name) {
       candidate = null;
-      stalled = null;
-      retryAfter = 0;
       if (name !== account) return { complete: false, articles: [] };
-      const list = await request<ArticleList & { status?: string }>('list');
+      const list = await request<ArticleList & { status?: string; reason?: string }>('list');
       if (list.status === 'login-required') return { complete: false, articles: [], loginRequired: true };
+      if (list.complete !== true) {
+        const detail = typeof list.reason === 'string' ? list.reason : list.status;
+        return { complete: false, articles: [], detail };
+      }
       candidate = latestArticle(list, Date.now());
+      // Before the first complete read the monitor lists again every poll.
+      // Keep recovery and its cooldown for the same verified article.
+      if (candidate && stalled && !sameArticle(candidate, stalled)) stalled = null;
       return list;
     },
     async readPage(target) {
@@ -184,7 +212,8 @@ export function windowsWechat(profile: DesktopProfile, configuredOcr: string | u
       if (recover) retryAfter = Date.now() + 90_000;
       const page = await request<ReadResult>('read', target, undefined, allowOpen, recover);
       if (page.status === 'refresh-unconfirmed') stalled = target;
-      if (page.status === 'complete' || page.status === 'wrong-article' || page.status === 'crashed') stalled = null;
+      if (page.status === 'complete' || page.status === 'partial' ||
+          page.status === 'wrong-article' || page.status === 'crashed') stalled = null;
       if (page.status !== 'complete') return page;
       const rows = page.rows.map(({ timeText, ...row }) => ({ ...row, minimumAgeMs: minimumAge(timeText) }));
       return { ...page, rows };

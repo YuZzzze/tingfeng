@@ -387,7 +387,13 @@ function App() {
       else setNotice({error:false,text:result});
       const latest=await request('status').then(reply=>reply.json()).catch(()=>null);
       if (latest) setData(latest);
-    }catch(error){setNotice({error:true,text:error instanceof Error?error.message:'操作失败'});}
+    }catch(error){
+      const text=error instanceof Error?error.message:'操作失败';
+      if (name==='prepare'||name==='open-catalog') {
+        // WeChat can stay in front longer than the notification timeout.
+        setArticleReport(text);
+      } else setNotice({error:true,text});
+    }
     finally{
       if (name==='confirm-receipt'||name==='send-held') setRevision(value=>value+1);
       setBusy(false);
@@ -407,7 +413,7 @@ function App() {
         {lite && <button className="exit" disabled={busy || !connected || !!data?.pending} onClick={()=>run('exit',{confirm:true},
           '退出本机控制台？后台监听不受影响。退出后需要双击快捷方式重新打开。如果想稍后从收藏夹访问，直接关闭网页即可。')}><LogOut size={18}/>退出控制台</button>}
       </nav>
-      <div className="sidebar-footer"><Monitor size={17}/><div>本机控制台<small>Windows · v0.1.5</small></div></div>
+      <div className="sidebar-footer"><Monitor size={17}/><div>本机控制台<small>Windows · v0.1.6</small></div></div>
     </aside>
     <main><header><div><IconButton className="menu" aria-label="菜单" onClick={()=>setExpanded(true)}><Menu/></IconButton><h1>{pages[page].title}</h1></div>
       <div className="clock"><Badge tone={connected?'indigo':'red'} text={connected?'控制台已连接':'正在重连'}/><time><CalendarDays size={15}/>北京时间 {time(now,true)}</time></div></header>

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { configFile, runtimeDirectory as runtime } from './paths.ts';
 import { tradingDay } from './calendar.ts';
-import { inspectArticle, openCatalog, previewCandidate, windowsWechat } from './desktop.ts';
+import { inspectArticle, navigationExitCodes, openCatalog, previewCandidate, windowsWechat } from './desktop.ts';
 import { settings, configureLocal } from './settings.ts';
 import { status, control, events, flagged, pause, snapshot, stop, suspend, wake, type Command } from './control.ts';
 import { runMonitor, runObserver, type MonitorOptions } from './monitor.ts';
@@ -169,6 +169,28 @@ try {
     'desktop-unconfigured': '请检查本机微信窗口配置、控件映射、采集程序和 OCR。',
     'catalog-not-confirmed': '未能核实「柚子小风」独立主页，未进入文章。',
     'navigation-in-progress': '项目正在操作微信窗口，本次不重复打开。',
+    'wechat-not-responding': '微信窗口未及时响应，本次操作已停止。请先确认微信搜索框能展开和收起，勿连续重试。',
+    'desktop-timeout': '桌面助手处理超时，本次操作已停止。请先检查微信是否响应，勿连续重试。',
+    'search-unconfirmed': '微信搜索框或结果没有按预期变化，本次操作已停止。请先确认搜索框能正常展开和收起。',
+    'input-changed': '检测到输入、焦点或窗口变化，本次操作已停止。请先完成手头操作。',
+    'activation-failed': '微信未切到前台，本次操作已停止。请手动打开目标公众号主页。',
+    'wechat-main-not-unique': '未找到唯一的微信主窗口，未开始搜索。',
+    'unexpected-window-size': '微信窗口尺寸不适合识别搜索框，未开始搜索。',
+    'search-not-found': '未识别到微信左上角的搜索框，未点击或输入。',
+    'no-search-panel': '微信搜索下拉框未展开，未输入账号。',
+    'search-focus-missing': '搜索下拉框已展开，但未确认输入焦点，未输入账号。',
+    'unverified-search-panel': '无法确认当前搜索框为空且已聚焦，未输入账号。',
+    'results-not-visible': '已输入公众号名称，但未看到搜索结果，未点击结果。',
+    'account-section-not-unique': '未识别到唯一的「公众号」分组，未点击搜索结果。',
+    'account-not-unique': '未核实「公众号」分组首行的完整名称，未点击搜索结果。',
+    'search-still-open': '点击公众号后搜索下拉框仍未收起，已停止。',
+    'standalone-not-confirmed': '未确认公众号主页已在独立窗口打开，未继续选文。',
+    'sidebar-not-verified': '未核实微信侧栏中的公众号主页或恢复按钮，已停止。',
+    'point-unavailable': '搜索目标位置已变化或被遮挡，已取消点击。',
+    'input-failed': '微信搜索快捷键或账号输入未完成，已停止。',
+    'result-changed': '搜索期间检测到输入或结果变化，已停止。',
+    'region-obscured': '需要识别的微信区域被遮挡，已停止。',
+    'ocr-failed': '无法识别微信窗口文字，请检查本机 OCR。',
     'multiple-candidates': '同一天有多篇候选，尚不能确认最新一篇，未进入文章。',
     'invalid-sample-day': '请用 YYYY-MM-DD 指定北京时间今天以前的日期。',
     'article-not-confirmed': '未能核对唯一目标文章、发布时间和文章标识。未更新已读记录。',
@@ -180,5 +202,5 @@ try {
   };
   const reason = error instanceof Error ? error.message : '';
   console.error(Object.hasOwn(messages, reason) ? messages[reason] : '操作失败，请检查本地配置、运行目录与程序依赖。');
-  process.exitCode = 1;
+  process.exitCode = action === 'prepare' || action === 'open-catalog' ? navigationExitCodes.get(reason) ?? 1 : 1;
 }

@@ -48,7 +48,7 @@ if (location.hash || (lite && location.search)) {
 const messages: Record<string, string> = {
   'article-not-confirmed': '未能核对最新文章。请确认微信已登录、主窗口可用，再重试。',
   'multiple-candidates': '最新日期有多篇文章，目前不能确认哪篇最新。未启动监听。',
-  'navigation-in-progress': '微信窗口正在操作中，请稍后重试。',
+  'navigation-in-progress': '已有任务正在操作微信，本次未重复打开。请等待当前操作结束。',
   'desktop-process-failed': '微信采集程序未完成检查。请核对安装文件和微信窗口后重试。',
   'setup-comments-incomplete': '已找到文章，但还没能完整读取留言。请保留窗口，等加载完成后重试。',
   'setup-check-needed': '文章检查结果已过期，请重新检查微信。',
@@ -74,6 +74,28 @@ const messages: Record<string, string> = {
   'qq-authorization-missing': '请在系统设置中检查推送截止时间。',
   'stop-first': '请先停止监听。', 'pause-first': '请先暂停监听，避免切换正在读取的文章。',
   'article-unavailable': '未能确认唯一目标文章，请检查微信窗口。', 'bot-failed': 'QQ 操作未完成，请检查凭证和网络。',
+  'wechat-not-responding': '微信窗口未及时响应，本次操作已停止。请先确认微信搜索框能展开和收起，勿连续重试。',
+  'desktop-timeout': '桌面助手处理超时，本次操作已停止。请先检查微信是否响应，勿连续重试。',
+  'search-unconfirmed': '微信搜索框或结果没有按预期变化，本次操作已停止。请先确认搜索框能正常展开和收起，再手动打开「柚子小风」主页。',
+  'input-changed': '检测到输入、焦点或窗口变化，本次操作已停止。请先完成手头操作。',
+  'activation-failed': '微信未切到前台，本次操作已停止。请手动打开「柚子小风」主页，再回到听风选文。',
+  'wechat-main-not-unique': '未找到唯一的微信主窗口，未开始搜索。',
+  'unexpected-window-size': '微信窗口过小或显示比例不支持，未开始搜索。请放大微信窗口。',
+  'search-not-found': '未识别到微信左上角的搜索框，未点击或输入。请确认搜索框可见且没有其他搜索词。',
+  'no-search-panel': '微信搜索下拉框未展开，未输入账号。请确认在微信主窗口按 Ctrl+F 能打开搜索。',
+  'search-focus-missing': '搜索下拉框已展开，但未确认输入焦点，未输入账号。',
+  'unverified-search-panel': '无法确认当前搜索框为空且已聚焦，未输入账号。请先收起已有的下拉框。',
+  'results-not-visible': '已输入「柚子小风」，但未看到搜索结果，未点击结果。',
+  'account-section-not-unique': '未识别到唯一的「公众号」分组，未点击搜索结果。不要点收藏或网络搜索结果。',
+  'account-not-unique': '未核实「公众号」分组首行的完整名称，未点击结果。请只在该分组内确认「柚子小风」，不要点收藏或网络搜索结果。',
+  'search-still-open': '点击公众号后搜索下拉框仍未收起，已停止。若微信无响应，请勿连续重试。',
+  'standalone-not-confirmed': '未确认「柚子小风」主页已在独立窗口打开，未继续选文。',
+  'sidebar-not-verified': '未核实微信侧栏中的公众号主页或恢复按钮，已停止。',
+  'point-unavailable': '搜索目标位置已变化或被遮挡，已取消点击。',
+  'input-failed': '微信搜索快捷键或账号输入未完成，已停止。',
+  'result-changed': '搜索期间检测到输入或结果变化，已停止。',
+  'region-obscured': '需要识别的微信区域被其他窗口遮挡，已停止。',
+  'ocr-failed': '无法识别微信窗口文字，请检查本机 OCR。',
   'not-held': '该记录不可补发，请检查最新状态。', 'stop-pending': '仍在停止中，请等待当前操作结束。',
 };
 export async function request(path: string, body?: object, signal?: AbortSignal) {
@@ -84,6 +106,10 @@ export async function request(path: string, body?: object, signal?: AbortSignal)
   });
   if (!response.ok) {
     const info = await response.json().catch(() => ({}));
+    if (info.error === 'article-unavailable' && (path === 'actions/prepare' || path === 'actions/open-catalog')) {
+      const target = path === 'actions/prepare' ? '最新文章' : '公众号主页';
+      throw new Error(`未能核实${target}。\n\n若微信无响应，请停止操作，勿连续重试。若微信响应正常且停在搜索结果，请在「公众号」分组下点开「柚子小风」，确认主页打开后回到听风重试。不要点收藏或网络搜索结果。`);
+    }
     throw new Error(messages[info.error] || '操作未完成，请检查状态后再试。');
   }
   return response;
