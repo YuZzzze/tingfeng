@@ -82,7 +82,7 @@ function Test-FFmpegSource([string]$Path) {
 $ffmpegCommit = '9db86ce5b5b454dfc96c435f9f0723012980c37f'
 $ffmpegSource = Join-Path $cache 'licenses/Electron-FFmpeg-source.tar.gz'
 if (!(Test-FFmpegSource $ffmpegSource)) {
-    $git = (Get-Command git.exe -CommandType Application).Source
+    $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
     $checkout = (New-Item -ItemType Directory -Path (Join-Path $cache ('ffmpeg-' + [Guid]::NewGuid().ToString('N')))).FullName
     try {
         & $git -C $checkout init --bare --quiet

@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $output = Join-Path $root 'release'
-$sevenZip = (Get-Command 7z.exe -CommandType Application).Source
+$sevenZip = (Get-Command 7z.exe -CommandType Application | Select-Object -First 1).Source
 $version = (Get-Content -LiteralPath "$root/package.json" -Raw | ConvertFrom-Json).version
 $modules = @(Get-Content -LiteralPath "$root/packaging/SourceFiles.txt" -Encoding utf8 | Where-Object { $_ -like 'src/*.ts' })
 $sums = Get-Content -LiteralPath "$output/SHA256SUMS.txt"

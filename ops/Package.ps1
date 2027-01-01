@@ -33,7 +33,8 @@ if (!$SkipWebBuild) {
 $framework='desktop\bin\Release\net10.0-windows'
 if (!(Test-Path "$framework\WechatDesktop.exe")) { throw 'Run dotnet build desktop/WechatDesktop.csproj -c Release first' }
 & "$PSScriptRoot\New-AppIcons.ps1" -Destination "$build\assets"
-& (Get-Command pwsh.exe).Source -NoProfile -NonInteractive -File "$PSScriptRoot\New-QQSample.ps1" -Template > "$build\assets\qq-test.png"
+$pwsh = (Get-Command pwsh.exe -CommandType Application | Select-Object -First 1).Source
+& $pwsh -NoProfile -NonInteractive -File "$PSScriptRoot\New-QQSample.ps1" -Template > "$build\assets\qq-test.png"
 if ($LASTEXITCODE) { throw 'Cannot render test card' }
 $stages=Join-Path $root ('runtime/package-'+[guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Path $stages,$output -Force | Out-Null
