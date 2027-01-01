@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Alert, Button, TextField } from '@mui/material';
 import { Check, ChevronRight, FileCheck2, MessageCircle, Monitor, Play, ScanLine, Send, Smartphone } from 'lucide-react';
-import type { Action, Overview } from './api';
+import { beijingExpiry, type Action, type Overview } from './api';
 
 type SetupProps = { data: Overview; run: Action; now: number };
 
@@ -56,7 +56,7 @@ export function SampleCheck({data, run}: Pick<SetupProps,'data'|'run'>) {
 export default function Setup({data, now, run, skip}: SetupProps & { skip: () => void }) {
   const {config, bot, setupPreview: preview} = data;
   const [send, setSend] = useState(true);
-  const [until, setUntil] = useState(config.expiresAt.slice(0,16));
+  const [until, setUntil] = useState(beijingExpiry(config.expiresAt));
   const [recheck, setRecheck] = useState(false);
   const steps = [
     {label:'检查微信', done:!!preview && !recheck},
@@ -98,7 +98,7 @@ export default function Setup({data, now, run, skip}: SetupProps & { skip: () =>
         }}>检查微信并打开最新文章</Button>
       </> : last ? <>
         <h3><Play/>确认监听计划</h3>
-        <p>北京时间交易日 {config.prepareAt} 准备，09:15–15:00 每 {config.intervalSeconds} 秒检查。首次读取的已有留言不推送。</p>
+        <p>北京时间交易日 {config.prepareAt} 准备，09:15–15:00 每 {config.intervalSeconds} 秒检查。盘前留言不推送。盘中首次读全时，确认在开盘后发布且仍在时限内的作者留言可立即推送。</p>
         {send ? <>
           <p>手机已确认收到测试图。只向已绑定的 QQ 发送核验通过的新增作者原图，超过 {config.maxGapSeconds} 秒暂扣。</p>
           <TextField label="推送截止时间 · 北京时间" type="datetime-local" required value={until}

@@ -54,13 +54,17 @@ jobs:
         run: pnpm --dir panel install --frozen-lockfile
       - name: Build Windows capture helper
         run: dotnet build desktop/WechatDesktop.csproj -c Release
+      - name: Build control panel
+        run: pnpm --dir panel run build
+      - name: Verify offline product behavior before packaging
+        run: ./scripts/verify-product.cmd
       - name: Prepare verified build tools and runtimes
         run: |
           ./ops/Get-BuildTools.ps1
           ./ops/Get-DistributionTools.ps1
       - name: Build and verify both installers
         run: |
-          ./ops/Package.ps1 -ToolsRoot "$PWD/runtime/distribution-tools"
+          ./ops/Package.ps1 -SkipWebBuild -ToolsRoot "$PWD/runtime/distribution-tools"
           ./ops/Test-Installers.ps1
       - name: Keep verified installers for one day
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -142,6 +146,8 @@ jobs:
           ## Windows x64 安装包
 
           两个版本选一个即可。安装后按首次使用向导连接电脑微信。
+
+          旧版升级请先备份，停止监听并退出控制台，卸载旧版后再安装，避免遗留旧 OCR 动态库。默认个人数据目录会保留。
 
           - [标准版]($base/$standard)：桌面客户端和系统托盘。
           - [轻量版]($base/$lite)：浏览器管理，不含 Electron。

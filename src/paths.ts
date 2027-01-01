@@ -10,7 +10,7 @@ if (home !== undefined && (!home.trim() || !isAbsolute(home))) throw new Error('
 export const runtimeDirectory = join(home ?? packageRoot, 'runtime');
 export const configFile = join(home ?? packageRoot, 'config.local.json');
 
-function localAppDirectory(): string {
+export function localAppDirectory(): string {
   const base = process.env.LOCALAPPDATA;
   if (!base || !isAbsolute(base)) throw new Error('windows-profile-required');
   return join(base, 'WechatCommentCloud');

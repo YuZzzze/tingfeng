@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindRecipient } from './qq-bind.ts';
+import { withManualSender } from './control.ts';
 import { captureSample } from './desktop.ts';
 import { configFile, packaged, packageRoot } from './paths.ts';
 import { getBotToken, privateDelivery, recipientBinding, type BotIdentity } from './qq-client.ts';
@@ -117,7 +118,7 @@ try {
       const png = await captureSample(extra[0], signal, config?.desktop, config?.tesseract);
       try {
         const confirmed = bound ?? await bindRecipient(signal, (phrase, expiresAt) => emit('waiting', { phrase, expiresAt }), 'bind-article');
-        if (confirmed) await testImage(confirmed, png);
+        if (confirmed) await withManualSender(() => testImage(confirmed, png));
         else showStatus();
       } finally {
         png.fill(0);
@@ -128,18 +129,18 @@ try {
     case 'bind-test': {
       if (!isConfigured() || isBound()) { showStatus(); break; }
       const confirmed = await bindRecipient(signal, (phrase, expiresAt) => emit('waiting', { phrase, expiresAt }), action);
-      if (confirmed && action === 'bind-test') await testImage(confirmed);
+      if (confirmed && action === 'bind-test') await withManualSender(() => testImage(confirmed));
       else showStatus();
       break;
     }
     case 'verify': await getBotToken(readCredentials(), signal); emit('authenticated'); break;
-    case 'send-sample': await testImage(); break;
+    case 'send-sample': await withManualSender(() => testImage()); break;
     case 'confirm-receipt': acknowledgeImage(); break;
     default: throw new Error('invalid-arguments');
   }
 } catch (error) {
   const category = error instanceof Error ? error.message : '';
   const safe = /^(qq-token-unavailable:-?\d+|qq-credentials-missing|storage-failed|no-attempt|recipient-needed|binding-(in-progress|expired|cancelled|invalid)|gateway-(http:\d+|closed:\d+|unavailable|untrusted|timeout|protocol|interrupted|heartbeat))$/.test(category);
-  emit(safe ? category : 'setup-failed');
-  process.exitCode = 1;
+  emit(safe || category === 'instance-locked' ? category : 'setup-failed');
+  process.exitCode = category === 'instance-locked' ? 2 : 1;
 }

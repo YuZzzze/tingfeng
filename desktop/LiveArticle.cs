@@ -175,11 +175,15 @@ internal static class LiveArticle
         }
         var comments = Load(page);
         if (comments == null) return new { status = "partial" };
-        var entries = comments.Entries().ToArray();
         if (request.Operation == "read")
-            return new { status = "complete", article = target, rows = entries.Select(entry => entry.Data), emptyConfirmed = false };
-        var match = entries.Single(entry => entry.Data.Author && entry.Data.OccurrenceId == request.OccurrenceId);
+            return new { status = "complete", article = target, rows = comments.Entries().Select(entry => entry.Data), emptyConfirmed = false };
+        if (comments.CaptureEntry(request.OccurrenceId) is not { } match)
+            return new { status = "unreadable", reason = "comment-capture-ambiguous" };
         var image = AuthorSample.Take(page, match.Source, request.Tesseract ?? "");
+        var verified = page.Comments();
+        if (verified?.Summary.Folded != 0 || verified.CaptureEntry(request.OccurrenceId) is not { } current ||
+            !Automation.Compare(match.Source.Container, current.Source.Container))
+            return new { status = "unreadable", reason = "comment-capture-ambiguous" };
         return new { status = "captured", article = target, match.Data.OccurrenceId, originalPng = image.Png,
             body = match.Data.Body, ocrBody = image.Text };
     }

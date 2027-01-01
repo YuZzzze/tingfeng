@@ -79,13 +79,16 @@ internal static class CatalogNavigation
         throw new InvalidOperationException("article-tab-not-confirmed");
     }
 
-    public static void OpenItem(Window window, AutomationElement document, ProfileArticles.Item item)
+    public static void OpenItem(Window window, AutomationElement document, AutomationElement button, uint tick)
     {
         window.EnsureAvailable();
+        var info = button.Current;
         if (ProfileDocument(window.Root) is not { } current || !Automation.Compare(document, current) ||
-            !item.Button.Current.IsEnabled || item.Button.Current.IsOffscreen ||
-            !item.Button.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
+            !info.IsEnabled || info.IsOffscreen || info.Name != button.Cached.Name ||
+            info.ClassName != button.Cached.ClassName ||
+            !button.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
             throw new InvalidOperationException("article-not-in-view");
+        if (CatalogSearch.InputTick() != tick) throw new InvalidOperationException("input-changed");
         ((InvokePattern)action).Invoke();
     }
 
@@ -207,13 +210,16 @@ internal static class CatalogNavigation
         return true;
     }
 
-    private static void RefreshOvernightProfile(Window window)
+    private static void RefreshProfile(Window window, bool confirmFresh)
     {
         var root = window.Root;
-        using var owner = Process.GetProcessById(root.Current.ProcessId);
-        // A reused tab in a long-lived browser may still show yesterday's cached
-        // feed. Check the lifetime of the browser, never the date in a title.
-        if (owner.StartTime.ToUniversalTime().AddHours(8).Date >= DateTime.UtcNow.AddHours(8).Date) return;
+        if (!confirmFresh)
+        {
+            using var owner = Process.GetProcessById(root.Current.ProcessId);
+            if (owner.StartTime.ToUniversalTime().AddHours(8).Date >= DateTime.UtcNow.AddHours(8).Date) return;
+        }
+        // An existing profile can be stale even within the same day. When
+        // choosing a live target, require a fresh document from this tab.
         var view = BrowserTabs.ActiveView(root) ?? throw new InvalidOperationException("profile-view-unknown");
         var document = ProfileDocument(root) ?? throw new InvalidOperationException("existing-profile-not-ready");
         var initial = document.GetRuntimeId();
@@ -247,7 +253,7 @@ internal static class CatalogNavigation
         throw new InvalidOperationException("profile-refresh-unconfirmed");
     }
 
-    private static Window? UseStandalone(DesktopProfile? profile, bool loading = false)
+    private static Window? UseStandalone(DesktopProfile? profile, bool loading = false, bool confirmFresh = false)
     {
         bool sawUnreadyProfile = false;
         foreach (var root in Browsers(profile))
@@ -264,14 +270,14 @@ internal static class CatalogNavigation
             }
             var window = Window.FromBrowser(root);
             if (ProfileDocument(window.Root) == null) throw new InvalidOperationException("profile-changed");
-            if (!loading) RefreshOvernightProfile(window);
+            if (!loading) RefreshProfile(window, confirmFresh);
             return window;
         }
         if (sawUnreadyProfile && !loading) throw new InvalidOperationException("existing-profile-not-ready");
         return null;
     }
 
-    private static Window? FromOpenArticle(DesktopProfile? profile, string tesseract)
+    private static Window? FromOpenArticle(DesktopProfile? profile, string tesseract, bool confirmFresh)
     {
         var publisher = new AndCondition(new PropertyCondition(AutomationElement.AutomationIdProperty, "js_name"),
             new PropertyCondition(AutomationElement.NameProperty, Account));
@@ -291,7 +297,7 @@ internal static class CatalogNavigation
                 window.EnsureAvailable();
                 if (ProfileDocument(window.Root) != null && BrowserTabs.Snapshot(window).Any(tab => tab.Active && tab.Key == selected))
                 {
-                    RefreshOvernightProfile(window);
+                    RefreshProfile(window, confirmFresh);
                     return window;
                 }
             }
@@ -375,7 +381,7 @@ internal static class CatalogNavigation
         throw new InvalidOperationException("recovery-timeout");
     }
 
-    public static (Window Browser, string Path) Open(string account, string? tesseract, DesktopProfile? profile)
+    public static (Window Browser, string Path) Open(string account, string? tesseract, DesktopProfile? profile, bool confirmFresh = false)
     {
         if (account != Account || !Environment.UserInteractive) throw new InvalidOperationException("invalid-target");
         if (profile != null)
@@ -384,7 +390,7 @@ internal static class CatalogNavigation
             if (!profile.Standalone) throw new InvalidOperationException("standalone-profile-required");
         }
         uint tick = CatalogSearch.InputTick();
-        var existing = UseStandalone(profile) ?? FromOpenArticle(profile, tesseract ?? "");
+        var existing = UseStandalone(profile, confirmFresh: confirmFresh) ?? FromOpenArticle(profile, tesseract ?? "", confirmFresh);
         if (existing != null) return (existing, "reused");
         var existingHandles = Browsers(profile).Select(root => root.Current.NativeWindowHandle).ToHashSet();
         IntPtr main = CatalogSearch.FocusMain(tick);
@@ -405,6 +411,7 @@ internal static class CatalogNavigation
                     if (searched && CatalogSearch.InputTick() == tick &&
                         !existingHandles.Contains(opened.Root.Current.NativeWindowHandle))
                         ManagedTabs.Load()?.RememberNewProfile(opened, []);
+                    if (confirmFresh && detached) RefreshProfile(opened, confirmFresh: true);
                     return (opened, detached ? "detached" : "opened");
                 }
                 if (!detached && GetForegroundWindow() == main && CatalogSearch.InputTick() == tick &&

@@ -97,10 +97,12 @@ internal sealed record ArticlePage(Article Article, string Title, AutomationElem
 
     public DateOnly Day => DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeMilliseconds(Article.PublishedAt).ToOffset(TimeSpan.FromHours(8)).DateTime);
 
-    public bool Matches(ProfileArticles.Item item)
+    public bool Matches(ProfileArticles.Card card)
     {
-        return Day == item.Day &&
-            Regex.Replace(Title, @"\s+", " ") == Regex.Replace(item.Title, @"\s+", " ");
+        var published = DateTimeOffset.FromUnixTimeMilliseconds(Article.PublishedAt).ToOffset(TimeSpan.FromHours(8));
+        return Day == card.Published.Day &&
+            (!card.Published.Time.HasValue || TimeOnly.FromDateTime(published.DateTime) == card.Published.Time.Value) &&
+            Regex.Replace(Title, @"\s+", " ") == Regex.Replace(card.Title, @"\s+", " ");
     }
 
     public ArticleComments? Comments()

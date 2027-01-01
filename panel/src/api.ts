@@ -1,3 +1,10 @@
+import { selectionMessages } from '../../src/navigation';
+
+export function beijingExpiry(value: string) {
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? new Date(at + 8 * 3600_000).toISOString().slice(0, 16) : '';
+}
+
 export type Mode = 'observe' | 'capture' | 'send';
 export type Action = (name: string, data?: object, confirmation?: string) => Promise<void>;
 export interface RecordItem {
@@ -20,11 +27,13 @@ export interface History {
 }
 export interface Config {
   configured: boolean; ocr: boolean; prepareAt: string; intervalSeconds: number;
-  maxGapSeconds: number; expiresAt: string; autoRestart: boolean;
+  maxGapSeconds: number; expiresAt: string; autoRestart: boolean; pruneConfirmedImages: boolean;
+  heartbeatEnabled: boolean; heartbeatEndpoint: string; heartbeatKeySet: boolean;
 }
 interface Stats { publishedAt: number; rows: number; authors: number }
 interface Snapshot {
-  day?: string; intervalSeconds?: number;
+  day?: string; intervalSeconds?: number; detail?: string; logWriteFailed?: boolean;
+  heartbeat?: 'ok' | 'failed';
   status: string; mode: Mode; updatedAt: number; running: boolean; stale: boolean; deliveryEnabled: boolean;
   readStalled: boolean; suspended: boolean; pauseRequested: boolean; stopRequested: boolean;
   lastReadAt: number | null; articleStats?: Stats; unmatchedImages?: number; newComments?: number;
@@ -33,6 +42,7 @@ interface Snapshot {
 export interface Overview {
   setupPreview?: { title: string; publishedAt: number; checkedAt: number; rows: number; authors: number } | null;
   day: string; account: string; trading: boolean | null; current: Snapshot | null;
+  calendarExpiresSoon: string | null;
   config: Config; lastStats?: Stats; today: History; logs: Snapshot[]; pending: string;
   bot: { configured: boolean; bound: boolean; sample?: string | null; lastBotCheck: { time: number; ok: boolean } | null;
     pairingInterrupted?: boolean; pairing: { phrase: string; expiresAt: number } | null };
@@ -47,7 +57,7 @@ if (location.hash || (lite && location.search)) {
 }
 const messages: Record<string, string> = {
   'article-not-confirmed': '未能核对最新文章。请确认微信已登录、主窗口可用，再重试。',
-  'multiple-candidates': '最新日期有多篇文章，目前不能确认哪篇最新。未启动监听。',
+  ...selectionMessages,
   'navigation-in-progress': '已有任务正在操作微信，本次未重复打开。请等待当前操作结束。',
   'desktop-process-failed': '微信采集程序未完成检查。请核对安装文件和微信窗口后重试。',
   'setup-comments-incomplete': '已找到文章，但还没能完整读取留言。请保留窗口，等加载完成后重试。',
@@ -58,12 +68,17 @@ const messages: Record<string, string> = {
   'confirm-first': '请先确认这次操作。',
   'unauthorized': lite ? '连接已失效，请刷新页面。' : '连接已失效，请从启动器重新打开控制台。',
   'busy': '有操作正在执行，请稍候。',
+  'instance-locked': '推送通道已被占用。请等当前发送结束，或停止自动推送监听后再试。',
   'already-running': '已有监听在运行。', 'launch-failed': '启动失败，请检查运行环境与配置。',
   'invalid-settings': '请检查时间和间隔。准备时间应早于 09:15，检查间隔为 10–45 秒。',
+  'invalid-heartbeat': '请检查失联提醒接收地址和密钥。地址须使用 HTTPS，路径为 /heartbeat，并且不能带用户信息、查询参数或片段。密钥仅允许 32–128 位英文字母、数字、下划线或连字符。',
+  'heartbeat-key-required': '请填写失联提醒密钥。首次启用或更换接收地址时需要重新填写。',
+  'heartbeat-storage-failed': '无法保存失联提醒密钥。请检查当前 Windows 用户及本机存储权限后重试。',
   'recipient-needed': '请先绑定收件人。', 'expired': '请先在系统设置中指定未来的推送截止时间。',
   'desktop-unconfigured': '请登录微信并打开一篇公众号文章，再检测环境。',
   'ocr-missing': '未找到本机 OCR，无法核对原图。请检查安装文件后重新检测。',
   'binding-invalid': '本机无法读取原绑定，请检查当前 Windows 用户和机器人配置。',
+  'recipient-mismatch': '无法确认推送目标与本机 QQ 绑定一致。请先核对机器人和收件账号，旧版监听需停止后重新启动。',
   'receipt-not-eligible': '记录已更新或不符合确认条件，请重新查看留言。',
   'no-image': '未找到可核验的原图。',
   'upload-failed': '图片上传失败，未提交私聊消息。可以稍后手动重试。',
@@ -98,6 +113,13 @@ const messages: Record<string, string> = {
   'ocr-failed': '无法识别微信窗口文字，请检查本机 OCR。',
   'not-held': '该记录不可补发，请检查最新状态。', 'stop-pending': '仍在停止中，请等待当前操作结束。',
 };
+export function eventDetail(code?: string) {
+  if (!code) return '';
+  if (code === 'image-prune-failed') return '历史原图清理失败，请检查本机存储。';
+  if (code === 'delivery-hold-failed') return '无法登记超时暂扣，请检查本机账本。';
+  if (code === 'delivery-continued') return '继续处理上次完整读取的留言。';
+  return Object.hasOwn(messages, code) ? messages[code] : '';
+}
 export async function request(path: string, body?: object, signal?: AbortSignal) {
   const response = await fetch('/api/' + path, {
     method: body ? 'POST' : 'GET', signal,

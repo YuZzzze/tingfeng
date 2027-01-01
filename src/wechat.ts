@@ -21,6 +21,7 @@ export interface CommentRow {
   author: boolean;
   body: string;
   minimumAgeMs?: number;
+  maximumAgeMs?: number;
 }
 
 export type Page =
@@ -47,25 +48,35 @@ export interface RowCapture {
 export interface WeChat {
   listArticles(accountName: string): Promise<ArticleList>;
   readPage(target: Article): Promise<Page>;
-  captureRow(target: Article, occurrenceId: string): Promise<RowCapture | null>;
+  captureRow(target: Article, occurrenceId: string, operationSignal?: AbortSignal): Promise<RowCapture | null>;
   refreshCrashedTab?(target: Article): Promise<void>;
 }
 
-export function latestArticle(list: ArticleList, now: number): Article | null {
-  if (list.complete !== true) return null;
+export function articleSelection(list: ArticleList, now: number):
+    { article: Article } | { detail: 'list-incomplete' | 'list-format-unconfirmed' | 'no-candidates' | 'multiple-candidates' } {
+  if (list.complete !== true) return { detail: 'list-incomplete' };
+  if (!Array.isArray(list.articles)) return { detail: 'list-format-unconfirmed' };
   const candidates = new Map<string, Article>();
   for (const article of list.articles) {
-    if (article.account !== account || !article.id.trim()) return null;
+    if (article?.account !== account || typeof article.id !== 'string' || !article.id.trim()) {
+      return { detail: 'list-format-unconfirmed' };
+    }
     if (!Number.isSafeInteger(article.publishedAt) || article.publishedAt <= 0 || article.publishedAt > now) {
-      return null;
+      return { detail: 'list-format-unconfirmed' };
     }
     const previous = candidates.get(article.id);
-    if (previous && previous.publishedAt !== article.publishedAt) return null;
+    if (previous && previous.publishedAt !== article.publishedAt) return { detail: 'list-format-unconfirmed' };
     candidates.set(article.id, article);
   }
   const [latest, runnerUp] = [...candidates.values()].sort((first, second) => second.publishedAt - first.publishedAt);
-  if (!latest || latest.publishedAt === runnerUp?.publishedAt) return null;
-  return latest;
+  if (!latest) return { detail: 'no-candidates' };
+  if (latest.publishedAt === runnerUp?.publishedAt) return { detail: 'multiple-candidates' };
+  return { article: latest };
+}
+
+export function latestArticle(list: ArticleList, now: number): Article | null {
+  const selection = articleSelection(list, now);
+  return 'article' in selection ? selection.article : null;
 }
 
 export function sameArticle(target: Article, actual: Article): boolean {
@@ -82,6 +93,8 @@ export function readableRows(page: Extract<Page, { status: 'complete' }>, previo
     if (row.minimumAgeMs !== undefined && (!Number.isSafeInteger(row.minimumAgeMs) || row.minimumAgeMs < 0)) {
       return false;
     }
+    if (row.maximumAgeMs !== undefined &&
+        (!Number.isSafeInteger(row.maximumAgeMs) || row.maximumAgeMs < (row.minimumAgeMs ?? 0))) return false;
     ids.add(row.occurrenceId);
   }
   return true;

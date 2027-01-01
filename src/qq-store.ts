@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BotCredentials, BotIdentity } from './qq-client.ts';
@@ -45,21 +45,59 @@ export function readCredentials(): BotCredentials {
   }
 }
 
-function protect(input: Buffer, method: 'Protect' | 'Unprotect'): Buffer {
+function protectionCommand(method: 'Protect' | 'Unprotect', purpose: 'qq' | 'heartbeat') {
   const shell = join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const script = `
     $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName System.Security
     $data = [Convert]::FromBase64String([Console]::In.ReadToEnd())
-    $context = [Text.Encoding]::UTF8.GetBytes('WechatCommentCloud:qq:v1')
+    $context = [Text.Encoding]::UTF8.GetBytes('WechatCommentCloud:${purpose}:v1')
     $result = [Security.Cryptography.ProtectedData]::${method}($data, $context, 'CurrentUser')
     [Console]::Out.Write([Convert]::ToBase64String($result))`;
-  const output = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+  return { shell, args: ['-NoProfile', '-NonInteractive', '-Command', script] };
+}
+
+function protect(input: Buffer, method: 'Protect' | 'Unprotect', purpose: 'qq' | 'heartbeat' = 'qq'): Buffer {
+  const { shell, args } = protectionCommand(method, purpose);
+  const output = execFileSync(shell, args, {
     input: input.toString('base64'), windowsHide: true, timeout: 15_000, encoding: 'ascii',
     stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 65536,
   });
   if (!output.trim()) throw new Error('credential-storage-failed');
   return Buffer.from(output.trim(), 'base64');
+}
+
+export function sealHeartbeatKey(endpoint: string, key: string): string {
+  const data = Buffer.from(JSON.stringify({ endpoint, key }));
+  try {
+    return protect(data, 'Protect', 'heartbeat').toString('base64');
+  } finally {
+    data.fill(0);
+  }
+}
+
+export async function openHeartbeatKey(endpoint: string, encrypted: string, signal: AbortSignal): Promise<string> {
+  let data: Buffer | undefined;
+  try {
+    const { shell, args } = protectionCommand('Unprotect', 'heartbeat');
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = execFile(shell, args, {
+        windowsHide: true, timeout: 15_000, encoding: 'ascii', maxBuffer: 65536, signal,
+      }, (error, stdout) => error ? reject(error) : resolve(stdout));
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(encrypted);
+    });
+    data = Buffer.from(output.trim(), 'base64');
+    const saved = JSON.parse(data.toString('utf8'));
+    if (saved.endpoint !== endpoint || typeof saved.key !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(saved.key)) {
+      throw new Error('invalid-store');
+    }
+    return saved.key;
+  } catch {
+    throw new Error('heartbeat-storage-failed');
+  } finally {
+    data?.fill(0);
+  }
 }
 
 export function saveIdentity(identity: BotIdentity): void {

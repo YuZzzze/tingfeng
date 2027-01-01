@@ -46,16 +46,24 @@ internal sealed class Reader(Window window)
         }
         if (catalog == null || catalog.Current.IsOffscreen ||
             Window.Text(window.Require(catalog, "catalogAccount")) != account ||
-            window.Require(catalog, "catalogReady").Current.IsOffscreen) throw new InvalidOperationException();
+            window.Find(catalog, "catalogReady") is not { Current.IsOffscreen: false })
+            throw new InvalidOperationException("list-loading");
+        int expected = Count(window.Require(catalog, "catalogCount"));
         var result = new Dictionary<Article, AutomationElement>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in window.Rows(catalog, "articlePrefix"))
         {
             var article = new Article(account, Window.Text(window.Require(item, "itemId")),
                 PublishedAt(window.Require(item, "itemTime")));
+            if (!ids.Add(article.Id) || article.PublishedAt <= 0 || article.PublishedAt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                throw new InvalidOperationException("list-format-unconfirmed");
             result.Add(article, item);
         }
-        if (result.Count == 0 || Count(window.Require(catalog, "catalogCount")) != result.Count)
-            throw new InvalidOperationException();
+        if (window.Find(window.Root, "catalog") is not { } current || !Automation.Compare(catalog, current) ||
+            current.Current.IsOffscreen || window.Find(current, "catalogReady") is not { Current.IsOffscreen: false } ||
+            Count(window.Require(current, "catalogCount")) != expected) throw new InvalidOperationException("list-changing");
+        if (result.Count != expected) throw new InvalidOperationException("list-incomplete");
+        if (result.Count == 0) throw new InvalidOperationException("no-candidates");
         return result;
     }
 
@@ -116,6 +124,21 @@ internal sealed class Reader(Window window)
     private object Comments(Article target, AutomationElement panel)
     {
         int count = Count(window.Require(panel, "commentCount"));
+        if (count == 0)
+        {
+            // Zero from the counter can be a loading placeholder. The mapped
+            // empty control must also be visible in the same verified panel.
+            bool LooksEmpty() => !panel.Current.IsOffscreen &&
+                window.Find(panel, "empty") is { Current.IsOffscreen: false } &&
+                !window.Rows(panel, "commentPrefix").Any();
+            if (!LooksEmpty()) return new { status = "unreadable" };
+            Thread.Sleep(180);
+            if (CurrentArticle() != target ||
+                window.Find(window.Root, "comments") is not { } current || !Automation.Compare(panel, current) ||
+                Count(window.Require(panel, "commentCount")) != 0 || !LooksEmpty())
+                return new { status = "unreadable" };
+            return new { status = "complete", article = target, rows = Array.Empty<Comment>(), emptyConfirmed = true };
+        }
         var seen = new Dictionary<string, Comment>();
         foreach (var page in Pages(panel))
         {
@@ -130,10 +153,10 @@ internal sealed class Reader(Window window)
             }
             if (seen.Count == count) break;
         }
-        bool empty = count == 0 && !window.Require(panel, "empty").Current.IsOffscreen;
-        if (count != seen.Count || count != Count(window.Require(panel, "commentCount")) || CurrentArticle() != target)
+        if (count != seen.Count || count != Count(window.Require(panel, "commentCount")) ||
+            CurrentArticle() != target || window.Find(window.Root, "comments") is not { } final || !Automation.Compare(panel, final))
             throw new InvalidOperationException();
-        return new { status = "complete", article = target, rows = seen.Values, emptyConfirmed = empty };
+        return new { status = "complete", article = target, rows = seen.Values, emptyConfirmed = false };
     }
 
     private object Capture(Article target, AutomationElement panel, string occurrence)
@@ -170,7 +193,12 @@ internal sealed class Reader(Window window)
         if (target.Account != request.Account) throw new InvalidOperationException();
         if (request.Operation == "read" && request.AllowOpen && !window.Standalone)
         {
-            var item = Catalog(target.Account, false)[target];
+            var catalog = Catalog(target.Account, false);
+            long latest = catalog.Keys.Max(article => article.PublishedAt);
+            if (catalog.Keys.Count(article => article.PublishedAt == latest) != 1)
+                throw new InvalidOperationException("multiple-candidates");
+            if (target.PublishedAt != latest || !catalog.TryGetValue(target, out var item))
+                throw new InvalidOperationException("list-changing");
             window.Invoke(item);
             WaitFor("article");
         }

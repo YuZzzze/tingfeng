@@ -25,6 +25,8 @@ internal sealed class ArticleComments
     public IEnumerable<AutomationElement> Expanders => copies.SelectMany(copy => copy.Expanders);
     public Counts Summary { get; private set; } = null!;
 
+    private static string NormalizeBody(string body) => Regex.Replace(body.Normalize(), @"\s+", "");
+
     public IEnumerable<(Comment Data, Row Source)> Entries()
     {
         var seen = new Dictionary<string, int>();
@@ -33,11 +35,26 @@ internal sealed class ArticleComments
             bool author = row.Body != null;
             string body = row.Body ?? "";
             string fingerprint = author ? (row.Reply ? "reply:" : "author:") +
-                Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Regex.Replace(body.Normalize(), @"\s+", "")))) : "reader";
+                Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(NormalizeBody(body)))) : "reader";
             int ordinal = seen.GetValueOrDefault(fingerprint) + 1;
             seen[fingerprint] = ordinal;
             yield return (new Comment($"{fingerprint}:{ordinal}", author, body, row.Time ?? ""), row);
         }
+    }
+
+    internal static bool UniqueAuthorBody(IEnumerable<(bool Reply, string? Body)> rows, bool reply, string body)
+    {
+        string normalized = NormalizeBody(body);
+        return rows.Count(row => row.Reply == reply && row.Body != null && NormalizeBody(row.Body) == normalized) == 1;
+    }
+
+    public (Comment Data, Row Source)? CaptureEntry(string? occurrenceId)
+    {
+        var match = Entries().SingleOrDefault(entry => entry.Data.Author && entry.Data.OccurrenceId == occurrenceId);
+        if (match.Source?.Body == null ||
+            !UniqueAuthorBody(copies[0].Rows.Select(row => (row.Reply, row.Body)), match.Source.Reply, match.Source.Body))
+            return null;
+        return match;
     }
 
     public string AuthorDigest()
@@ -97,6 +114,8 @@ internal sealed class ArticleComments
             copy.Rows.Add(new Row(pending, item, info.Name, reply, author ? parts[3] : null, author ? parts[2] : null));
             pending = null;
         }
+        // The standalone view exposes counters during rendering. An agreeing
+        // zero currently has no separate, verified empty-state control.
         if (pending != null || copies.Count == 0 || counts.Count < 2 || counts[0] == 0 ||
             counts.Any(count => count != counts[0])) return null;
         var primary = copies[0];

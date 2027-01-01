@@ -90,7 +90,7 @@ internal static class BrowserTabs
         return tabs;
     }
 
-    private static string Normalize(string label) => Regex.Replace(label.Normalize(), @"\s+", "");
+    internal static string Normalize(string label) => Regex.Replace(label.Normalize(), @"\s+", "");
 
     private static Rectangle ClientArea(Window window)
     {
@@ -150,7 +150,7 @@ internal static class BrowserTabs
         return label.Length != 0 ? label : ReadLabel(window, bounds, tesseract);
     }
 
-    public static string? Select(Window window, string title, string tesseract)
+    public static string? Select(Window window, string title, string tesseract, Action? recheck = null)
     {
         var inactive = Snapshot(window).Where(tab => !tab.Active);
         var expected = Normalize(title);
@@ -177,6 +177,7 @@ internal static class BrowserTabs
             return null;
         }
         if (Label(window, match.Element, area, tesseract) != expected) throw new InvalidOperationException("tab-changed");
+        recheck?.Invoke();
         Select(window, match.Element, area, tick);
         return match.Key;
     }

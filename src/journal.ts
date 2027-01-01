@@ -11,6 +11,25 @@ export interface Session extends Article {
 
 export type Submission = 'accepted' | 'rejected' | 'unknown';
 
+export function openingDisposition(
+  beforeOpen: boolean, hasPrevious: boolean, readAt: number, day: string,
+  minimumAgeMs?: number, maximumAgeMs?: number,
+): { baseline: boolean; hold: 'time-unknown' | null; previousReadAt: number | null } {
+  if (beforeOpen) return { baseline: true, hold: null, previousReadAt: null };
+  const open = Date.parse(`${day}T09:15:00+08:00`);
+  const uncertain = { baseline: false, hold: 'time-unknown', previousReadAt: null } as const;
+  if (!Number.isFinite(open) || minimumAgeMs === undefined || !Number.isSafeInteger(minimumAgeMs) || minimumAgeMs < 0) {
+    return uncertain;
+  }
+  // The label may denote an interval. Do not forward a first read that straddles market open.
+  const latestPosting = readAt - minimumAgeMs;
+  if (latestPosting < open) return { baseline: true, hold: null, previousReadAt: null };
+  if (hasPrevious) return { baseline: false, hold: null, previousReadAt: null };
+  if (maximumAgeMs === undefined || !Number.isSafeInteger(maximumAgeMs) ||
+      maximumAgeMs < minimumAgeMs || readAt - maximumAgeMs < open) return uncertain;
+  return { baseline: false, hold: null, previousReadAt: latestPosting };
+}
+
 interface CaptureTask {
   task: number;
   occurrenceId: string;
@@ -80,8 +99,8 @@ export class Journal {
         INSERT INTO comments(day, article, occurrence, digest, discovered_at, previous_read_at, minimum_age_ms, state, hold)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(article, occurrence) DO NOTHING
       `);
-      const baseline = beforeOpen || !previous;
       const known = this.database.prepare('SELECT digest FROM comments WHERE article = ? AND occurrence = ?');
+      const afterOpeningRead = !!previous && previous.lastReadAt >= Date.parse(`${day}T09:15:00+08:00`);
       let added = 0;
       for (const row of rows) {
         const existing = known.get(article.id, row.occurrenceId);
@@ -90,12 +109,12 @@ export class Journal {
           continue;
         }
         if (!row.author) continue;
-        let hold: string | null = null;
-        if (!baseline && !deliveryEnabled) hold = 'disabled';
-        else if (!baseline && row.minimumAgeMs === undefined) hold = 'time-unknown';
+        const decision = openingDisposition(beforeOpen, afterOpeningRead, readAt, day, row.minimumAgeMs, row.maximumAgeMs);
+        const hold = !decision.baseline && !deliveryEnabled ? 'disabled' : decision.hold;
+        const prior = previous?.lastReadAt ?? decision.previousReadAt;
         const result = insert.run(day, article.id, row.occurrenceId, bodyDigest(row.body), readAt,
-          previous?.lastReadAt ?? null, row.minimumAgeMs ?? null, baseline ? 'baseline' : 'capture', hold);
-        if (!baseline) added += Number(result.changes);
+          prior, row.minimumAgeMs ?? null, decision.baseline ? 'baseline' : 'capture', hold);
+        if (!decision.baseline) added += Number(result.changes);
       }
       this.database.exec('COMMIT');
       return added;
@@ -105,13 +124,13 @@ export class Journal {
     }
   }
 
-  pendingCaptures(day: string, maxGapMs?: number): CaptureTask[] {
+  pendingCaptures(day: string, maxGapMs?: number, includeDisabled = true): CaptureTask[] {
     if (maxGapMs !== undefined) this.holdDelayed(day, Date.now(), maxGapMs);
     return this.database.prepare(`
       SELECT task, occurrence AS occurrenceId, digest FROM comments
-      WHERE day = ? AND state = 'capture' AND (hold IS NULL OR hold = 'disabled')
+      WHERE day = ? AND state = 'capture' AND (hold IS NULL OR (? AND hold = 'disabled'))
       ORDER BY hold NULLS FIRST, capture_attempt_at NULLS FIRST, task LIMIT 4
-    `).all(day) as unknown as CaptureTask[];
+    `).all(day, Number(includeDisabled)) as unknown as CaptureTask[];
   }
 
   markCaptureAttempt(task: number): void {
@@ -126,19 +145,19 @@ export class Journal {
     `).run(png, capturedAt, task);
   }
 
-  private holdDelayed(day: string, now: number, maxGapMs: number): void {
+  holdDelayed(day: string, now: number, maxGapMs: number): void {
     if (!Number.isSafeInteger(maxGapMs) || maxGapMs <= 0) throw new Error('Missing delay policy');
     this.database.prepare(`
       UPDATE comments SET hold = 'delayed' WHERE day = ? AND state IN ('capture','ready') AND hold IS NULL
-        AND (previous_read_at IS NULL OR previous_read_at < ? OR discovered_at > ?
-             OR discovered_at - minimum_age_ms < ?)
+        AND (minimum_age_ms IS NULL OR previous_read_at IS NULL OR previous_read_at <= ? OR discovered_at > ?
+             OR discovered_at - minimum_age_ms <= ?)
     `).run(day, now - maxGapMs, now, now - maxGapMs);
   }
 
   nextImage(day: string, now: number, maxGapMs: number): ImageTask | undefined {
     this.holdDelayed(day, now, maxGapMs);
     return this.database.prepare(`
-      SELECT task, png, MIN(previous_read_at, discovered_at - COALESCE(minimum_age_ms, 0)) + ? AS validUntil
+      SELECT task, png, MIN(previous_read_at, discovered_at - minimum_age_ms) + ? AS validUntil
       FROM comments WHERE day = ? AND state = 'ready' AND hold IS NULL
       ORDER BY task LIMIT 1
     `).get(maxGapMs, day) as ImageTask | undefined;
@@ -171,6 +190,26 @@ export class Journal {
         AND phone_at IS NULL AND attempted_at <= ? AND result_at IS NOT NULL
     `).run(receivedAt, task, receivedAt);
     return result.changes === 1;
+  }
+
+  pruneConfirmedImages(now: number): number {
+    if (!Number.isSafeInteger(now) || now <= 0) throw new Error('invalid-time');
+    const cutoff = now - 90 * 86_400_000;
+    const cutoffDay = new Date(cutoff + 8 * 3_600_000).toISOString().slice(0, 10);
+    // Leave the most recent 20 recorded days intact even on seldom-used machines.
+    // Only a matching manual phone receipt closes an accepted delivery.
+    const result = this.database.prepare(`
+      UPDATE comments SET png = NULL WHERE task IN (
+        SELECT task FROM comments
+        WHERE day < ? AND day NOT IN (SELECT day FROM sessions ORDER BY day DESC LIMIT 20)
+          AND state = 'accepted' AND hold IS NULL AND png IS NOT NULL
+          AND discovered_at <= captured_at AND captured_at <= uploaded_at
+          AND uploaded_at <= attempted_at AND attempted_at <= result_at AND result_at <= phone_at
+          AND phone_at < ?
+        ORDER BY task LIMIT 50
+      )
+    `).run(cutoffDay, cutoff);
+    return Number(result.changes);
   }
 
   summary(day: string) {

@@ -6,7 +6,7 @@ import { Activity, ArrowRight, Bell, BellOff, Bot, ChevronRight, Clock3, FileTex
   Image as ImageIcon, Inbox, LayoutDashboard, ListFilter, Menu, MessageCircle, MessagesSquare, Monitor, Pause,
   Play, Radio, RefreshCw, RotateCw, ScanLine, Send, Settings2, ShieldCheck, Square, UserRound, Ellipsis, CalendarDays,
   ImageOff, Smartphone, CircleAlert, ChevronLeft, SlidersHorizontal, LogOut } from 'lucide-react';
-import { lite, request, subscribe, type Action, type Config, type History, type Mode, type Overview, type RecordItem } from './api';
+import { beijingExpiry, eventDetail, lite, request, subscribe, type Action, type Config, type History, type Mode, type Overview, type RecordItem } from './api';
 import Setup, { BindAccount, CredentialsForm, SampleCheck } from './Setup';
 import './style.css';
 
@@ -100,6 +100,9 @@ function health(data: Overview) {
   if (current.stopRequested) return { text: '正在停止', tone: 'amber', note: '等待当前任务退出。' };
   if (current.suspended) return { text: '监听已暂停', tone: 'amber', note: '暂停期间不读取文章，也不提交新消息。' };
   const label = statusNames[current.status] || current.status;
+  if (current.status === 'article-unknown' && eventDetail(current.detail)) {
+    return { text: label, tone: 'red', note: eventDetail(current.detail) };
+  }
   if (current.status === 'calendar-unknown') return { text:label, tone:'red', note:'当前日期未收录在交易日历中，已暂停采集和推送。' };
   if (current.status === 'comment-identity-conflict') return { text:label, tone:'red', note:'本轮未更新已读记录，避免重复发图。请查看日志。' };
   if (current.status === 'refresh-requested') return { text:'正在恢复文章', tone:'amber', note:'已请求重新加载，等待读回原文章和完整留言。' };
@@ -142,14 +145,24 @@ function Controls({ data, run, go, checking }: Shared & { checking: boolean }) {
   const canCheck = !current.suspended && !['non-trading-day','calendar-unknown','outside-hours'].includes(current.status);
   return <div className="actions">
     {canCheck && <Button variant="contained" disabled={checking} startIcon={checking?<CircularProgress size={15}/>:<RefreshCw/>} onClick={()=>run('check')}>{checking?'检查中…':'立即检查'}</Button>}
-    <Button variant={current.suspended?'contained':'outlined'} startIcon={current.suspended ? <Play /> : <Pause />} onClick={() => run(current.suspended ? 'resume' : 'pause', {},
-      current.suspended && current.mode === 'send' ? '恢复监听及原推送配置？' : undefined)}>{current.suspended ? '恢复监听' : '暂停监听'}</Button>
+    <Button variant={current.suspended?'contained':'outlined'} startIcon={current.suspended ? <Play /> : <Pause />} onClick={() => {
+      const receiverActive = data.config.heartbeatEnabled || current.heartbeat;
+      const confirmation = current.suspended
+        ? current.mode === 'send' ? '恢复监听及原推送配置？' : undefined
+        : receiverActive ? '暂停监听会停止发送心跳。请先停止独立接收端，以免误报。确认暂停？' : undefined;
+      run(current.suspended ? 'resume' : 'pause', {}, confirmation);
+    }}>{current.suspended ? '恢复监听' : '暂停监听'}</Button>
     <Button className="more" aria-label="更多监听操作" aria-haspopup="menu" aria-expanded={!!anchor} onClick={event=>setAnchor(event.currentTarget)}><Ellipsis/></Button>
     <ActionMenu anchorEl={anchor} open={!!anchor} onClose={()=>setAnchor(null)} slotProps={{paper:{className:'operation-menu'}}}>
       <MenuItem onClick={()=>start(current.mode)}><RotateCw size={16}/>重启监听</MenuItem>
       {(Object.keys(modes) as Mode[]).filter(item=>item!==current.mode).map(item=><MenuItem key={item} onClick={()=>start(item)}>
         <SlidersHorizontal size={16}/>{setupPage(item)===null?'切换到':'配置'}{modes[item]}</MenuItem>)}
-      <MenuItem sx={{color:'error.main'}} onClick={()=>{setAnchor(null);run('stop', {}, '停止采集与推送，保留所有记录。确认停止？');}}><Square size={16}/>停止监听</MenuItem>
+      <MenuItem sx={{color:'error.main'}} onClick={()=>{
+        setAnchor(null);
+        const receiverReminder = data.config.heartbeatEnabled || current.heartbeat
+          ? '请先停止独立接收端，以免误报。' : '';
+        run('stop', {}, receiverReminder + '停止采集与推送，保留所有记录。确认停止？');
+      }}><Square size={16}/>停止监听</MenuItem>
     </ActionMenu>
   </div>;
 }
@@ -160,7 +173,7 @@ function Records({ rows, open, empty }: { rows: RecordItem[]; open: (row: Record
     {rows.map(row => <button className="record" key={row.task} onClick={() => open(row)}>
       <span className="numeric">{time(row.discoveredAt)}</span>
       {row.hasImage ? <span className="image-label"><ImageIcon size={15}/>查看原图</span>
-        : <span className="image-label missing"><ImageOff size={15}/>{row.state==='baseline'?'不采集':'暂无原图'}</span>}
+        : <span className="image-label missing"><ImageOff size={15}/>{row.state==='baseline'?'不采集':row.phoneAt?'原图已清理':'暂无原图'}</span>}
       <span><Badge text={labels[stateOf(row)]} tone={toneOf(stateOf(row))}/></span>
       <span className="numeric">{stateOf(row)==='held' ? holds[row.hold!] : time(row.phoneAt || row.resultAt)}</span><ChevronRight size={16}/>
     </button>)}
@@ -184,7 +197,8 @@ function Detail({ row, close, run, data }: { row: RecordItem; close: () => void;
   const receipt = !row.phoneAt && row.attemptedAt && row.resultAt && ['accepted','unknown'].includes(row.state);
   return <Dialog open onClose={close} fullWidth maxWidth="sm"><DialogTitle>作者留言详情</DialogTitle><DialogContent>
     {url && !failure ? <img className="preview" src={url} onError={()=>setFailure(true)} alt="微信单条留言原始截图"/>
-      : <Empty>{failure ? '无法读取原图' : row.hasImage ? '读取原图中' : row.state==='baseline' ? '监听开始前已存在，不截图、不推送' : '未取得通过校验的原图'}</Empty>}
+      : <Empty>{failure ? '无法读取原图' : row.hasImage ? '读取原图中' : row.state==='baseline' ? '监听开始前已存在，不截图、不推送'
+        : row.phoneAt ? '已确认手机实收，历史原图已清理。' : '未取得通过校验的原图'}</Empty>}
     <Pair label="状态">{labels[stateOf(row)]}</Pair>
     {held && <Pair label="暂扣原因">{holds[row.hold!]}</Pair>}
     <Pair label="发现时间">{time(row.discoveredAt, true)}</Pair><Pair label="截图核验">{time(row.capturedAt, true)}</Pair>
@@ -204,12 +218,13 @@ function Detail({ row, close, run, data }: { row: RecordItem; close: () => void;
 }
 function Logs({ data, small = false }: { data: Overview; small?: boolean }) {
   const [filter, setFilter] = useState('all');
-  const rows = data.logs.filter(item => filter === 'all' || ['red','amber'].includes(toneOf(item.status)));
+  const rows = data.logs.filter(item => filter === 'all' || item.detail?.endsWith('-failed') || ['red','amber'].includes(toneOf(item.status)));
   return <>{!small && <div className="filters"><ListFilter size={18}/><TextField select sx={{ width: 160 }} value={filter} onChange={event => setFilter(event.target.value)}>
     <MenuItem value="all">全部状态变化</MenuItem><MenuItem value="error">异常与提醒</MenuItem></TextField></div>}
     {!rows.length ? <Empty>暂无运行事件</Empty> : <div className="timeline">{rows.slice(0, small ? 5 : 200).map((item, index) =>
       <div className="event" key={item.updatedAt + ':' + index}><i className={'dot ' + toneOf(item.status)}/>
         <div><strong>{statusNames[item.status] || item.status}</strong>
+          {eventDetail(item.detail) && <span>{eventDetail(item.detail)}</span>}
           <span>{item.newComments ? `新增 ${item.newComments} 条作者留言` : modes[item.mode] || '监听'}{item.unmatchedImages ? ` · ${item.unmatchedImages} 张待核验` : ''}</span></div>
         <time>{time(item.updatedAt, !small)}</time></div>)}</div>}
   </>;
@@ -297,7 +312,7 @@ function Robot(props: Shared) {
     <p>{bot.sample ? '首次试发与日常推送分开记录。查看实际投递结果，请打开留言记录。' : '密钥仅由当前 Windows 用户加密保存，面板不会显示已保存的密钥。'}</p>
   </Card><Card title="接收与推送" more={<Badge text={bot.bound?'已绑定':'未绑定'} tone={bot.bound?'indigo':'gray'}/>}>
     <Pair label="接收方式">QQ 私聊</Pair><Pair label="自动推送">{pushStatus(data,now)}</Pair>
-    <Pair label="推送截止 · 北京时间">{config.expiresAt?config.expiresAt.slice(0,16).replace('T',' '):'未设置'}</Pair>
+    <Pair label="推送截止 · 北京时间">{beijingExpiry(config.expiresAt).replace('T',' ') || '未设置'}</Pair>
     {!bot.bound ? <BindAccount {...props}/>
       : <><p>QQ 受理不代表手机收到。可在留言详情中核对原图并确认收图。</p><div className="actions"><Button onClick={()=>go(5)}>推送设置</Button><Button onClick={()=>go(1)}>留言记录</Button><PushControl {...props}/></div></>}
   </Card></div>;
@@ -305,17 +320,67 @@ function Robot(props: Shared) {
 
 function Settings({ data, run, go }: Shared) {
   const [draft, setDraft] = useState<Config>(data.config);
+  const [heartbeatKey, setHeartbeatKey] = useState('');
+  const [heartbeatEndpointError, setHeartbeatEndpointError] = useState(false);
   const update = (patch: Partial<Config>) => setDraft(previous=>({...previous,...patch}));
+  const heartbeatAddress = (draft.heartbeatEndpoint ?? '').trim();
+  const heartbeatUrl = !/[\u0000-\u001f\u007f]/.test(heartbeatAddress)
+    && /^https:\/\/[^/@\\?#\s]+\/heartbeat$/i.test(heartbeatAddress) && URL.canParse(heartbeatAddress)
+    ? new URL(heartbeatAddress) : null;
+  const heartbeatEndpoint = heartbeatUrl?.pathname === '/heartbeat' ? heartbeatUrl.href : '';
+  const keyRequired = !data.config.heartbeatKeySet || heartbeatEndpoint !== data.config.heartbeatEndpoint;
   return <div className="two-col"><Card title="监听计划" more={<Clock3 size={19}/>}>
-    <form className="fields" onSubmit={event=>{event.preventDefault();run('settings',draft);}}>
+    <form className="fields" autoComplete="off" onSubmit={event=>{
+      event.preventDefault();
+      if (draft.heartbeatEnabled && !heartbeatEndpoint) {
+        setHeartbeatEndpointError(true);
+        return;
+      }
+      const enableCleanup = draft.pruneConfirmedImages && !data.config.pruneConfirmedImages;
+      const { configured: _configured, ocr: _ocr, heartbeatKeySet: _heartbeatKeySet, ...settings } = draft;
+      run('settings', {
+        ...settings,
+        heartbeatEnabled: draft.heartbeatEnabled ?? false,
+        heartbeatEndpoint: draft.heartbeatEnabled ? heartbeatEndpoint : data.config.heartbeatEndpoint ?? '',
+        ...(draft.heartbeatEnabled && heartbeatKey ? { heartbeatKey } : {}),
+      }, enableCleanup ? '确认开启盘后清理？请先备份需要保留的原图。删除后无法从听风恢复。' : undefined);
+      setHeartbeatKey('');
+    }}>
       <TextField type="time" required label="盘前准备时间 · 北京时间" slotProps={{htmlInput:{max:'09:14'}}} value={draft.prepareAt} onChange={event=>update({prepareAt:event.target.value})} helperText="需早于 09:15。"/>
       <TextField type="number" label="检查间隔（秒）" required slotProps={{htmlInput:{min:10,max:45}}} value={draft.intervalSeconds || ''} onChange={event=>update({intervalSeconds:Number(event.target.value)})} helperText="10–45 秒；仅交易日 09:15–15:00 推送。"/>
       <TextField type="number" label="允许延迟（秒）" required slotProps={{htmlInput:{min:15,max:3600}}} value={draft.maxGapSeconds || ''} onChange={event=>update({maxGapSeconds:Number(event.target.value)})} helperText="15–3600 秒；超出时限的留言暂扣，不自动补发。"/>
       {draft.maxGapSeconds>0 && draft.maxGapSeconds<=draft.intervalSeconds && <Alert severity="warning">允许延迟不大于检查间隔，采集和上传耗时可能导致新留言被暂扣。</Alert>}
-      <TextField type="datetime-local" label="推送截止 · 北京时间" slotProps={{inputLabel:{shrink:true}}} value={draft.expiresAt.slice(0,16)} onChange={event=>update({expiresAt:event.target.value?event.target.value+':00+08:00':''})} helperText="留空时不允许开启自动推送。"/>
+      <TextField type="datetime-local" label="推送截止 · 北京时间" slotProps={{inputLabel:{shrink:true}}} value={beijingExpiry(draft.expiresAt)} onChange={event=>update({expiresAt:event.target.value?event.target.value+':00+08:00':''})} helperText="留空时不允许开启自动推送。"/>
       <FormControlLabel control={<Switch checked={draft.autoRestart} onChange={event=>update({autoRestart:event.target.checked})}/>} label="监听进程异常退出后自动重启（最多 3 次）"/>
+      <FormControlLabel control={<Switch checked={draft.pruneConfirmedImages} onChange={event=>update({pruneConfirmedImages:event.target.checked})}/>}
+        label="盘后清理已确认手机实收超过 90 天的原图"/>
+      {draft.pruneConfirmedImages && <p className="hint">保留最近 20 个建档日的原图和全部记录。清理后无法恢复原图。</p>}
+      <FormControlLabel control={<Switch checked={draft.heartbeatEnabled ?? false} onChange={event=>{
+        update({heartbeatEnabled:event.target.checked});
+        setHeartbeatEndpointError(false);
+        if (!event.target.checked) setHeartbeatKey('');
+      }}/>} label="开启失联提醒"/>
+      {draft.heartbeatEnabled && <>
+        <TextField type="url" label="失联提醒接收地址" required value={draft.heartbeatEndpoint ?? ''} error={heartbeatEndpointError}
+          onChange={event=>{update({heartbeatEndpoint:event.target.value});setHeartbeatEndpointError(false);}}
+          helperText={heartbeatEndpointError ? '请输入 HTTPS 地址，路径须为 /heartbeat，且不能带用户信息、查询参数或片段。'
+            : '填写专用 HTTPS 地址，路径固定为 /heartbeat。'}/>
+        <TextField type="password" label="失联提醒密钥" autoComplete="new-password" required={keyRequired} value={heartbeatKey}
+          slotProps={{htmlInput:{pattern:'[A-Za-z0-9_\\-]{32,128}'}}}
+          onChange={event=>setHeartbeatKey(event.target.value)}
+          helperText={keyRequired ? '首次配置或更换地址时填写。32–128 位英文字母、数字、下划线或连字符。'
+            : '留空沿用已保存的密钥。更换时使用 32–128 位英文字母、数字、下划线或连字符。'}/>
+      </>}
+      {(draft.heartbeatEnabled || data.config.heartbeatEnabled || data.current?.heartbeat) &&
+        <Alert severity="info">
+          {draft.heartbeatEnabled && '请在另一台机器启动独立接收端。保存后重启监听生效。'}
+          关闭失联提醒会立即停止心跳。关闭、暂停监听或计划停机前，请先停止独立接收端，以免误报。
+        </Alert>}
       {data.current?.running && <Alert severity="info">保存后需重启监听才生效。如需立即停止发图，请在总览暂停推送。</Alert>}
-      <Button type="submit" variant="contained">保存设置</Button>
+      <div className="actions">
+        <Button type="submit" variant="contained">保存设置</Button>
+        <Button type="button" onClick={()=>{setDraft(data.config);setHeartbeatKey('');setHeartbeatEndpointError(false);}}>取消</Button>
+      </div>
     </form>
   </Card><Card title="本机运行" more={<Monitor size={20}/>}>
     <Pair label="交易日历">{data.trading===null?'未覆盖当前年份':data.trading?'今日交易':'今日休市'}</Pair>
@@ -413,7 +478,7 @@ function App() {
         {lite && <button className="exit" disabled={busy || !connected || !!data?.pending} onClick={()=>run('exit',{confirm:true},
           '退出本机控制台？后台监听不受影响。退出后需要双击快捷方式重新打开。如果想稍后从收藏夹访问，直接关闭网页即可。')}><LogOut size={18}/>退出控制台</button>}
       </nav>
-      <div className="sidebar-footer"><Monitor size={17}/><div>本机控制台<small>Windows · v0.1.6</small></div></div>
+      <div className="sidebar-footer"><Monitor size={17}/><div>本机控制台<small>Windows · v0.1.7</small></div></div>
     </aside>
     <main><header><div><IconButton className="menu" aria-label="菜单" onClick={()=>setExpanded(true)}><Menu/></IconButton><h1>{pages[page].title}</h1></div>
       <div className="clock"><Badge tone={connected?'indigo':'red'} text={connected?'控制台已连接':'正在重连'}/><time><CalendarDays size={15}/>北京时间 {time(now,true)}</time></div></header>
@@ -492,6 +557,13 @@ function Home(props: Shared & { open: (row: RecordItem) => void; checking: boole
     </Card>
     {alert && ['采集异常','微信文章崩溃'].includes(signal.text) && <Alert severity="error" action={<Button variant="text" color="inherit" onClick={()=>go(2)}>检查微信</Button>}>
       采集异常期间可能漏掉新留言。请确认已登录微信，并保留原文章窗口。
+    </Alert>}
+    {current?.heartbeat === 'failed' && <Alert severity="warning" action={<Button variant="text" color="inherit" onClick={()=>go(5)}>检查设置</Button>}>
+      向失联提醒接收端发送心跳失败。请检查接收端是否正在运行，以及接收地址、密钥和网络连接。
+    </Alert>}
+    {current?.logWriteFailed && <Alert severity="warning">运行日志写入失败，请检查磁盘空间和日志目录权限。</Alert>}
+    {data.calendarExpiresSoon && <Alert severity="warning">
+      交易日历覆盖至 {data.calendarExpiresSoon}。请在到期前更新听风，避免跨年后暂停自动监听。
     </Alert>}
     {!!issues && <Alert severity="warning" action={<Button variant="text" color="inherit" onClick={()=>go(1,'issues')}>核对记录</Button>}>
       今天有 {issues} 条留言被 QQ 拒绝或提交结果未知，系统不会自动重发。

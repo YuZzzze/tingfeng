@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { basename, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packaged, runtimeDirectory, toolPath } from './paths.ts';
-import { account, bodyDigest, intactScreenshot, latestArticle, sameArticle, type Article, type ArticleList,
+import { account, articleSelection, bodyDigest, intactScreenshot, latestArticle, sameArticle, type Article, type ArticleList,
          type CommentRow, type Page, type WeChat } from './wechat.ts';
 
 export interface DesktopProfile {
@@ -41,6 +41,11 @@ export const navigationExitCodes = new Map([
   ['standalone-not-confirmed', 25], ['point-unavailable', 26], ['input-failed', 27],
   ['result-changed', 28], ['unexpected-window-size', 29], ['ocr-failed', 30],
   ['sidebar-not-verified', 31], ['region-obscured', 32],
+  ['multiple-candidates', 33], ['list-loading', 34], ['list-load-failed', 35],
+  ['list-incomplete', 36], ['list-not-at-top', 37], ['list-format-unconfirmed', 38],
+  ['list-changing', 39], ['no-candidates', 40], ['candidate-not-confirmed', 41],
+  ['existing-profile-not-ready', 42], ['profile-refresh-unconfirmed', 43], ['list-order-unconfirmed', 44],
+  ['article-not-in-view', 45], ['profile-changed', 46], ['article-tab-not-confirmed', 47],
 ]);
 
 function checkNavigation(result: { status: string; reason?: string }) {
@@ -86,22 +91,24 @@ function execute(binary: string, args: string[], input: Uint8Array, signal: Abor
   });
 }
 
-function minimumAge(text: string): number | undefined {
+function ageBounds(text: string, now: number, readMs: number): Pick<CommentRow, 'minimumAgeMs' | 'maximumAgeMs'> {
   const label = text.trim();
-  if (label === '刚刚') return 0;
+  if (label === '刚刚') return { minimumAgeMs: 0, maximumAgeMs: 60_000 + readMs };
   const clock = /^(?:(\d{4}-\d{2}-\d{2}|昨天|今天)\s*)?([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(label);
   if (clock) {
-    const now = Date.now();
     const beijing = new Date(now + 8 * 3_600_000 - (clock[1] === '昨天' ? 86_400_000 : 0));
     const date = clock[1]?.includes('-') ? clock[1] : beijing.toISOString().slice(0, 10);
     const instant = Date.parse(`${date}T${clock[2]}:${clock[3]}:${clock[4] ?? '00'}+08:00`);
-    if (!Number.isFinite(instant) || instant > now) return undefined;
-    return Math.max(0, now - instant - (clock[4] ? 999 : 59_999));
+    if (!Number.isFinite(instant) || instant > now || beijingDay(instant) !== date) return {};
+    const maximumAgeMs = now - instant;
+    return { minimumAgeMs: Math.max(0, maximumAgeMs - (clock[4] ? 999 : 59_999)), maximumAgeMs };
   }
   const match = /^(\d+)\s*(秒|分钟|小时|天)前$/.exec(label);
-  if (!match) return undefined;
+  if (!match) return {};
   const units: Record<string, number> = { '秒': 1000, '分钟': 60_000, '小时': 3_600_000, '天': 86_400_000 };
-  return Number(match[1]) * units[match[2]];
+  const minimumAgeMs = Number(match[1]) * units[match[2]];
+  const maximumAgeMs = minimumAgeMs + units[match[2]] + readMs;
+  return Number.isSafeInteger(maximumAgeMs) ? { minimumAgeMs, maximumAgeMs } : {};
 }
 
 function requireProfile(profile: DesktopProfile, required: string[]) {
@@ -181,9 +188,10 @@ export function windowsWechat(profile: DesktopProfile, configuredOcr: string | u
     throw new Error('desktop-unconfigured');
   }
 
-  async function request<Result>(operation: string, target?: Article, occurrenceId?: string, allowOpen = false, recover = false) {
+  async function request<Result>(operation: string, target?: Article, occurrenceId?: string, allowOpen = false, recover = false,
+                                 requestSignal = signal) {
     const payload = JSON.stringify({ profile, account, operation, target, occurrenceId, allowOpen, tesseract, recover });
-    return JSON.parse(await execute(helper, [], Buffer.from(payload), signal)) as Result;
+    return JSON.parse(await execute(helper, [], Buffer.from(payload), requestSignal)) as Result;
   }
 
   let candidate: Article | null = null;
@@ -199,7 +207,9 @@ export function windowsWechat(profile: DesktopProfile, configuredOcr: string | u
         const detail = typeof list.reason === 'string' ? list.reason : list.status;
         return { complete: false, articles: [], detail };
       }
-      candidate = latestArticle(list, Date.now());
+      const selection = articleSelection(list, Date.now());
+      if ('detail' in selection) return { complete: false, articles: [], detail: selection.detail };
+      candidate = selection.article;
       // Before the first complete read the monitor lists again every poll.
       // Keep recovery and its cooldown for the same verified article.
       if (candidate && stalled && !sameArticle(candidate, stalled)) stalled = null;
@@ -210,21 +220,29 @@ export function windowsWechat(profile: DesktopProfile, configuredOcr: string | u
       candidate = null;
       const recover = standalone && stalled !== null && sameArticle(target, stalled) && Date.now() >= retryAfter;
       if (recover) retryAfter = Date.now() + 90_000;
+      const startedAt = Date.now();
       const page = await request<ReadResult>('read', target, undefined, allowOpen, recover);
       if (page.status === 'refresh-unconfirmed') stalled = target;
       if (page.status === 'complete' || page.status === 'partial' ||
           page.status === 'wrong-article' || page.status === 'crashed') stalled = null;
       if (page.status !== 'complete') return page;
-      const rows = page.rows.map(({ timeText, ...row }) => ({ ...row, minimumAgeMs: minimumAge(timeText) }));
+      if (page.rows.length === 0 && page.emptyConfirmed !== true) return { status: 'unreadable' };
+      const now = Date.now();
+      const readMs = Math.max(0, now - startedAt);
+      const rows = page.rows.map(({ timeText, ...row }) => ({ ...row, ...ageBounds(timeText, now, readMs) }));
       return { ...page, rows };
     },
-    async captureRow(target, occurrenceId) {
-      const pixels = await request<Pixels | { status: 'unreadable' }>('capture', target, occurrenceId);
+    async captureRow(target, occurrenceId, operationSignal) {
+      const captureSignal = operationSignal ? AbortSignal.any([signal, operationSignal]) : signal;
+      captureSignal.throwIfAborted();
+      const pixels = await request<Pixels | { status: 'unreadable' }>('capture', target, occurrenceId, false, false, captureSignal);
+      captureSignal.throwIfAborted();
       if (pixels.status !== 'captured' || !sameArticle(target, pixels.article) || pixels.occurrenceId !== occurrenceId) {
         return null;
       }
       const ocrBody = standalone ? pixels.ocrBody : await execute(tesseract, ['stdin', 'stdout', '-l', 'chi_sim+eng', '--psm', '6'],
-        Buffer.from(pixels.bodyPng, 'base64'), signal);
+        Buffer.from(pixels.bodyPng, 'base64'), captureSignal);
+      captureSignal.throwIfAborted();
       if (!ocrBody?.trim() || bodyDigest(ocrBody) !== bodyDigest(pixels.body)) return null;
       return {
         article: pixels.article, occurrenceId, originalPng: Buffer.from(pixels.originalPng, 'base64'),

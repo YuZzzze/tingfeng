@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as wait } from 'node:timers/promises';
-import { control, events, status, type Mode } from './control.ts';
+import { control, events, previousEvents, status, withManualSender, type Mode } from './control.ts';
 import { packageRoot, runtimeDirectory } from './paths.ts';
 import { publicSettings, configureLocal, settings } from './settings.ts';
 import { inspectArticle, navigationExitCodes, windowsWechat } from './desktop.ts';
@@ -11,7 +11,7 @@ import { isBound, isConfigured, qqDirectory, readIdentity } from './qq-store.ts'
 import { Journal } from './journal.ts';
 import { privateDelivery, recipientBinding } from './qq-client.ts';
 import { intactScreenshot, account, sameArticle, readableRows } from './wechat.ts';
-import { tradingDay } from './calendar.ts';
+import { calendarWarning, tradingDay } from './calendar.ts';
 
 const databaseFile = join(runtimeDirectory, 'monitor.sqlite');
 const monitorCli = join(packageRoot, 'src', 'cli.ts');
@@ -79,16 +79,25 @@ export function image(task: number) {
   } finally { db.close(); }
 }
 
-function recentEvents() {
-  if (!existsSync(events)) return [];
-  const size = statSync(events).size;
-  const buffer = Buffer.alloc(Math.min(size, 128 * 1024));
-  const file = openSync(events, 'r');
-  try { readSync(file, buffer, 0, buffer.length, size - buffer.length); } finally { closeSync(file); }
-  return buffer.toString().trim().split('\n').slice(-200).reverse().flatMap(line => {
+function readEvents(path: string) {
+  let file: number;
+  try {
+    file = openSync(path, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  let text: string;
+  try {
+    const size = fstatSync(file).size;
+    const buffer = Buffer.alloc(Math.min(size, 128 * 1024));
+    const length = readSync(file, buffer, 0, buffer.length, size - buffer.length);
+    text = buffer.toString('utf8', 0, length);
+  } finally { closeSync(file); }
+  return text.trim().split('\n').slice(-200).reverse().flatMap(line => {
     try {
-      const { updatedAt, status, mode, newComments, unmatchedImages, deliveryEnabled, lastReadAt, articleStats } = JSON.parse(line);
-      return [{ updatedAt, status, mode, newComments, unmatchedImages, deliveryEnabled, lastReadAt, articleStats }];
+      const { updatedAt, status, detail, mode, newComments, unmatchedImages, deliveryEnabled, lastReadAt, articleStats } = JSON.parse(line);
+      return [{ updatedAt, status, detail, mode, newComments, unmatchedImages, deliveryEnabled, lastReadAt, articleStats }];
     } catch { return []; }
   });
 }
@@ -105,23 +114,35 @@ function sampleStatus() {
 export function overview() {
   const current = status();
   const day = localDate();
-  const logs = recentEvents();
+  const logs = readEvents(events);
+  if (logs.length < 200) logs.push(...readEvents(previousEvents).slice(0, 200 - logs.length));
   const today = history(day);
   const lastStats = logs.find(entry => entry.articleStats && entry.lastReadAt &&
     new Date(entry.lastReadAt + 28800000).toISOString().slice(0, 10) === day)?.articleStats;
-  return { account, day, trading: tradingDay(day) ?? null, current, today, logs, lastStats, setupPreview: verifiedPreview(),
+  return { account, day, trading: tradingDay(day) ?? null, calendarExpiresSoon: calendarWarning(day),
+    current, today, logs, lastStats, setupPreview: verifiedPreview(),
     config: publicSettings(), bot: { configured: isConfigured(), bound: isBound(), lastBotCheck, pairing, pairingInterrupted, sample: sampleStatus() }, pending };
 }
 
-function checkLaunch(mode: Mode) {
+function panelIdentity() {
+  const identity = readIdentity();
+  const delivery = settings().delivery;
+  const binding = recipientBinding(identity.appId, identity.userOpenid);
+  if (delivery && delivery.recipientBinding !== 'paired' && delivery.recipientBinding !== binding) {
+    throw new Error('recipient-mismatch');
+  }
+  return { identity, binding };
+}
+
+function checkLaunch(mode: Mode, requestedExpiry?: string) {
   const config = publicSettings();
   if (mode !== 'observe' && !config.configured) throw new Error('desktop-unconfigured');
   if (mode !== 'observe' && !config.ocr) throw new Error('ocr-missing');
   if (mode === 'send') {
     if (!isConfigured() || !isBound()) throw new Error('recipient-needed');
-    const until = Date.parse(config.expiresAt);
+    const until = Date.parse(requestedExpiry ?? config.expiresAt);
     if (!Number.isFinite(until) || until <= Date.now()) throw new Error('expired');
-    readIdentity();
+    panelIdentity();
   }
 }
 
@@ -165,7 +186,7 @@ function command(file: string, args: string[], input?: string): Promise<string> 
     child.on('error', () => reject(new Error('operation-failed')));
     child.on('close', code => {
       if (code === 0) return resolve(output.trim());
-      if (file === botCli) return reject(new Error('bot-failed'));
+      if (file === botCli) return reject(new Error(code === 2 ? 'instance-locked' : 'bot-failed'));
       if (args[0] === 'prepare' || args[0] === 'open-catalog') {
         if (child.killed) return reject(new Error('desktop-timeout'));
         for (const [reason, exitCode] of navigationExitCodes) {
@@ -209,10 +230,10 @@ function bind() {
 }
 
 async function submitHeld(task: number) {
+  const { identity, binding } = panelIdentity();
   const png = image(task);
   const settings = publicSettings();
-  const identity = readIdentity();
-  const bot = privateDelivery({ recipientBinding: recipientBinding(identity.appId, identity.userOpenid),
+  const bot = privateDelivery({ recipientBinding: binding,
     expiresAt: settings.expiresAt, maxGapMs: settings.maxGapSeconds * 1000 }, AbortSignal.timeout(35_000), () => false, identity);
   const db = new DatabaseSync(databaseFile);
   try {
@@ -249,9 +270,9 @@ async function perform(action: string, body: Record<string, unknown>) {
       if (mode === 'send') {
         if (!isBound() || sampleStatus() !== 'received') throw new Error('setup-test-needed');
         if (typeof body.expiresAt !== 'string' || !(Date.parse(body.expiresAt) > Date.now())) throw new Error('expired');
+        checkLaunch(mode, body.expiresAt);
         configureLocal({ expiresAt: body.expiresAt }, false);
-      }
-      checkLaunch(mode);
+      } else checkLaunch(mode);
       const result = await launch(mode);
       setupPreview = null;
       return result;
@@ -267,8 +288,10 @@ async function perform(action: string, body: Record<string, unknown>) {
     case 'resume-delivery':
       if (body.confirm !== true) throw new Error('confirm-first');
       if (!(Date.parse(publicSettings().expiresAt) > Date.now())) throw new Error('expired');
-      return control(action);
-    case 'pause': case 'resume': case 'pause-delivery': case 'check': return control(action);
+      return control(action, panelIdentity().binding);
+    case 'resume':
+      return control(action, current?.mode === 'send' ? panelIdentity().binding : '');
+    case 'pause': case 'pause-delivery': case 'check': return control(action);
     case 'settings': case 'detect':
       if (current?.running && action === 'detect') throw new Error('stop-first');
       if (action === 'detect') setupPreview = null;
@@ -312,7 +335,7 @@ async function perform(action: string, body: Record<string, unknown>) {
     }
     case 'send-held':
       if (body.confirm !== true || !Number.isSafeInteger(body.task)) throw new Error('confirm-first');
-      return submitHeld(Number(body.task));
+      return withManualSender(() => submitHeld(Number(body.task)));
     default: throw new Error('unknown-action');
   }
 }

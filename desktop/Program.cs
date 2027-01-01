@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 internal static class Program
@@ -48,36 +49,40 @@ internal static class Program
             }
             try
             {
-                if (request.Operation == "prepare") selectionStage = "profile";
-                Execute(request, options);
-                if (selectionStage != null) SelectionStage(selectionStage, "verified");
-            }
-            catch (Exception error) when (selectionStage != null)
-            {
-                var code = error is InvalidOperationException &&
-                    System.Text.RegularExpressions.Regex.IsMatch(error.Message, @"A[a-z0-9-]{1,64}z")
-                    ? error.Message : "failed";
-                SelectionStage(selectionStage, code);
-                throw;
+                if (request.Operation == "prepare") PrepareWithDiagnostics(() => Execute(request, options), options);
+                else Execute(request, options);
             }
             finally { if (navigating) navigation.ReleaseMutex(); }
         }
-        catch (InvalidOperationException error) when (System.Text.RegularExpressions.Regex.IsMatch(error.Message, "^[a-z0-9-]+$"))
+        catch (Exception error) { WriteFailure(error, options); }
+    }
+
+    private static void PrepareWithDiagnostics(Action prepare, JsonSerializerOptions options)
+    {
+        selectionStage = "profile";
+        try
         {
-            var status = error.Message is "multiple-candidates" or "navigation-in-progress" ? error.Message : "unreadable";
-            Console.Write(JsonSerializer.Serialize(new { status, reason = error.Message }, options));
+            prepare();
+            SelectionStage(selectionStage, "verified");
         }
-        catch (Exception error)
+        catch (Exception error) { WriteFailure(error, options); }
+        finally { selectionStage = null; }
+    }
+
+    private static void WriteFailure(Exception error, JsonSerializerOptions options)
+    {
+        var code = error is InvalidOperationException && Regex.IsMatch(error.Message, @"\A[a-z0-9-]{1,64}\z")
+            ? error.Message : null;
+        if (selectionStage != null) SelectionStage(selectionStage, code ?? "failed");
+        var status = code is "multiple-candidates" or "navigation-in-progress" ? code : "unreadable";
+        var reason = code ?? (error switch
         {
-            var reason = error switch
-            {
-                System.Windows.Automation.ElementNotAvailableException => "element-unavailable",
-                System.Runtime.InteropServices.COMException => "automation-failed",
-                InvalidOperationException => "control-not-confirmed",
-                _ => "desktop-failed"
-            };
-            Console.Write(JsonSerializer.Serialize(new { status = "unreadable", reason }, options));
-        }
+            System.Windows.Automation.ElementNotAvailableException => "element-unavailable",
+            System.Runtime.InteropServices.COMException => "automation-failed",
+            InvalidOperationException => "control-not-confirmed",
+            _ => "desktop-failed"
+        });
+        Console.Write(JsonSerializer.Serialize(new { status, reason }, options));
     }
 
     private static void Execute(Request request, JsonSerializerOptions options)

@@ -25,6 +25,8 @@ stop.flag
 /panel/dist/
 /panel/.vite/
 /private/
+/.local/backups/
+/.claude/settings*.json
 *.dpapi
 render-*.jsonl
 /data/
